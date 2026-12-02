@@ -43,9 +43,11 @@ INTERPRETERS = frozenset(["node", "nodejs", "sh", "bash", "dash", "env"])
 BUILD_TOOLS = frozenset(["make", "gmake", "cmake", "ninja"])
 PACKAGE_MANAGERS = frozenset(["npm", "yarn", "pnpm"])
 AGENT_NAMES = frozenset(["claude", "codex", "aider"])
-# Agent modes that wait for requests instead of doing work ("codex remote-control", "claude mcp serve"). Such a
-# server stays open for days and uses a little CPU while it waits, which must not count as an agent working.
+# Agent modes that wait for requests ("codex remote-control", "claude mcp serve"). Such a server stays open for
+# days and now and then uses a little CPU while it waits, but it also does the work of every request sent to it.
+# So it counts only while it is busy two checks in a row: waiting noise is a single minute, a request is a run.
 AGENT_SERVER_MODES = frozenset(["remote-control", "serve", "app-server", "mcp", "mcp-server", "login"])
+SERVER_SUFFIX = " server"
 WATCH_SCRIPTS = AGENT_NAMES | frozenset(["pip", "pip3"])   # programs that may be started as "python <name>"
 TRAIN_WORDS = frozenset(["train", "trainer", "training", "fit", "finetune", "finetuning"])
 OWN_FILES = ("ec2_idle.py", "install_guest.sh")
@@ -306,9 +308,7 @@ def classify(argv):
     if cmd == "docker" and (first == "build" or (first == "buildx" and second in ("build", "bake"))):
         return "builds", "docker build"
     if cmd in AGENT_NAMES:
-        if AGENT_SERVER_MODES.intersection(args):
-            return None    # a server waiting for agent work, not agent work
-        return "agents", cmd
+        return "agents", cmd + (SERVER_SUFFIX if AGENT_SERVER_MODES.intersection(args) else "")
     if _is_python(cmd):
         target = args[1] if args[:1] == ["-m"] and len(args) > 1 else (positional[0] if positional else "")
         text = "".join(c if c.isalnum() else " " for c in os.path.basename(target).lower())
@@ -366,7 +366,7 @@ def watch_busy(cfg, cpu_path):
 
     Builds and training runs older than WATCH_MAX_HOURS are ignored. An agent counts only while
     its CPU time grows between checks (the last readings are kept in cpu_path), so an agent left
-    open and idle never keeps the instance on.
+    open and idle never keeps the instance on. An agent server counts from its second busy check in a row.
     """
     before = load(cpu_path)
     after = {}
@@ -377,9 +377,15 @@ def watch_busy(cfg, cpu_path):
         if job["group"] == "agents":
             after[job["key"]] = job["cpu"]
             last = before.get(job["key"])
+            working = isinstance(last, int) and job["cpu"] - last >= AGENT_MIN_CPU_SECONDS * CLK_TCK
+            if job["name"].endswith(SERVER_SUFFIX):
+                if working:
+                    after["busy:" + job["key"]] = True
+                if not (working and before.get("busy:" + job["key"])):
+                    continue
             # A newly seen agent counts as activity once, because it has just started. After that it counts
             # only while its CPU time keeps growing.
-            if isinstance(last, int) and job["cpu"] - last < AGENT_MIN_CPU_SECONDS * CLK_TCK:
+            elif isinstance(last, int) and not working:
                 continue
         elif job["age"] > limit:
             continue
@@ -932,7 +938,9 @@ def check(cfg, expect_session=False, test_email=False):
             ok("Long-job check works (watching: %s; ignoring builds and training older than %d hours)"
                % (", ".join(cfg.watch), cfg.watch_max))
             for job in jobs:
-                if job["group"] == "agents":
+                if job["name"].endswith(SERVER_SUFFIX):
+                    note = "counts only while busy two checks in a row"
+                elif job["group"] == "agents":
                     note = "counts only while it uses CPU"
                 elif job["age"] > cfg.watch_max * 3600:
                     note = "running %.0f hours, too old, ignored" % (job["age"] / 3600)

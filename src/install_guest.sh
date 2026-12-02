@@ -94,7 +94,7 @@ if ((uninstall)); then
     if ((purge)); then
         root rm -rf /etc/ec2-idle.conf /etc/ec2-idle.conf.bak /run/ec2-idle /var/lib/ec2-idle
         echo "Idle timer removed completely, including its settings and saved state."
-        echo "Optional: delete this downloaded folder with: rm -rf ~/ec2-idle-stop-wake"
+        echo "Optional: delete this downloaded folder: $(dirname -- "$PWD")"
     else
         echo "Idle timer removed. Settings kept in /etc/ec2-idle.conf, so a later install reuses them."
         echo "For a completely clean removal, run again with: --uninstall --purge"

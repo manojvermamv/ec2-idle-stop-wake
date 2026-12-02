@@ -93,7 +93,7 @@ stateDiagram-v2
 | A program holding an idle lock (`systemd-inhibit --what=idle`) | The `sleep` and `shutdown` locks that system services hold all the time |
 | Builds, busy AI agents and training runs, if you turned on `--watch` | Web apps used without an SSH login |
 | Anything your own long-job check (probe) reports as busy | Background jobs that no check covers |
-| | An AI agent left open and idle, or an agent server waiting for requests (`codex remote-control`) |
+| | An AI agent left open and idle, or an agent server waiting for requests (`codex remote-control`), until it is busy two checks in a row |
 | | A build, training run or idle lock older than 12 hours |
 | | A service that is merely installed, enabled or running, unless a check reports it as busy |
 

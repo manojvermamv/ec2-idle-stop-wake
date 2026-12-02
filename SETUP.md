@@ -112,7 +112,7 @@ The file `src/ec2-idle-stack.yaml` creates the wake page and API, their permissi
 1. Open **CloudFormation → Create stack → With new resources**.
 2. Choose **Upload a template file** and pick `ec2-idle-stack.yaml`. Download it first from [src/ec2-idle-stack.yaml](https://github.com/manojvermamv/ec2-idle-stop-wake/blob/main/src/ec2-idle-stack.yaml) (**Download raw file**).
 3. Name the stack `ec2-idle`.
-4. Fill in your values from Step 0. The form has two groups: **Basic** (instance, PIN and email) and **Advanced** (everything optional). Only **InstanceId** and **WakePin** (your PIN) are required.
+4. Fill in your values from Step 0. The form has two groups: **Basic** (instance, PIN, login name and email) and **Advanced** (everything optional). Only **InstanceId**, **WakePin** (your PIN) and **SshUser** (your login name) are required.
 5. Tick the box that acknowledges IAM resources, then choose **Submit**.
 6. Wait for **CREATE_COMPLETE**, which usually takes about 2 minutes.
 
@@ -145,7 +145,7 @@ aws cloudformation describe-stacks --stack-name ec2-idle --query 'Stacks[0].Outp
 | `InstanceId` | required | Your instance. |
 | `WakePin` | required | Your PIN from Step 1 (4 to 64 letters and numbers). CloudFormation masks it in stack details. |
 | `InstanceRoleName` | empty | Your existing role name. If empty, a new role is created. |
-| `SshUser` | `ubuntu` | Login name shown in the connect command. |
+| `SshUser` | required | Login name shown in the connect command: `ubuntu` on Ubuntu, `ec2-user` on Amazon Linux, `admin` on Debian. |
 | `EbsKmsKeyArn` | empty | Only needed if your disk uses your own encryption key. |
 | `NotificationEmail` | empty | Where idle warning and stopped emails go. CloudFormation masks it in stack details. |
 | `WorkHoursStart` | empty | Optional daily start: a cron expression, then optionally `\|` and a time zone, for example `cron(0 9 ? * MON-FRI *)\|Asia/Kolkata`. Without a time zone it runs in UTC, and it follows daylight saving when you give a zone. [Cron format](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html#cron-based) |
@@ -250,7 +250,7 @@ bash temp_ssh.sh close <INSTANCE_ID>                # remove the rule
    cd ec2-idle-stop-wake/src
    ```
 
-   No `git`? Install it with `sudo apt install -y git` (Ubuntu/Debian) or `sudo dnf install -y git` (Amazon Linux).
+   No `git`? Install it with your system's package manager, for example `sudo apt install -y git` (Ubuntu, Debian), `sudo dnf install -y git` (Amazon Linux, Fedora, Rocky, Alma) or `sudo zypper install -y git` (SUSE).
 
 2. Paste the **GuestInstallCommand** from Step 2. It looks like this:
 
@@ -303,7 +303,7 @@ Leave the list out (`--watch` on its own) to watch all three. It is **off unless
 | Group | What keeps the instance on |
 |---|---|
 | `builds` | `make`, `cmake`, `ninja`, `cargo build`, `npm`, `yarn` or `pnpm` (install, ci, add, or run build), `pip install`, `docker build` and `docker buildx build` |
-| `agents` | `claude`, `codex` and `aider`, but **only while they are busy**. A newly started agent counts once, and after that only while it keeps using processor time between two checks, so an agent left open and idle does not keep the instance on. An agent running as a server that waits for requests (`codex remote-control`, `codex app-server`, `claude mcp serve` and similar) never counts. |
+| `agents` | `claude`, `codex` and `aider`, but **only while they are busy**. A newly started agent counts once, and after that only while it keeps using processor time between two checks, so an agent left open and idle does not keep the instance on. An agent running as a server that waits for requests (`codex remote-control`, `codex app-server`, `claude mcp serve` and similar) counts only while it is busy two checks in a row. That is a request being worked on. A single busy minute is the server's own background noise. |
 | `training` | A `python` program whose script or module name has the word `train`, `fit` or `finetune` in it, for example `python train.py` or `python -m trainer.main` |
 
 Good to know:
@@ -321,9 +321,9 @@ Good to know:
 
    ```sh
    #!/bin/sh
-   # Busy while a training script or an AI agent runs as user ubuntu.
-   pgrep -u ubuntu -f -- '^(/usr/bin/)?python3 /home/ubuntu/jobs/train\.py( |$)' >/dev/null && exit 0
-   pgrep -u ubuntu -x claude >/dev/null && exit 0
+   # Busy while a training script or an AI agent runs as your login user. Put in your own login name and path.
+   pgrep -u <SSH_USER> -f -- '^(/usr/bin/)?python3 /path/to/train\.py( |$)' >/dev/null && exit 0
+   pgrep -u <SSH_USER> -x claude >/dev/null && exit 0
    exit 1
    ```
 

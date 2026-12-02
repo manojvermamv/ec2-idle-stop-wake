@@ -168,8 +168,8 @@ CI can't start systemd inside a container, so it can't enable the timer or stop 
 | `temp_ssh.sh` after the review fixes (refused revoke, unreadable list, closing only one port) against a simulated AWS CLI | ✅ Passed |
 | `discover.sh` with every read denied: reports "UNKNOWN" and "COULD NOT CHECK" instead of "fine" | ✅ Passed (simulated AWS CLI) |
 | `EnableSessionManager=yes` on a live account | ✅ The guest came online in Systems Manager and returned live uptime. Interactive shell was outside this check. |
-| Current suite on Linux, Python 3.12 (Ubuntu 24.04) | ✅ 125 unit tests passed |
-| Idle locks and agent servers on the real Ubuntu 24.04 instance (systemd 255) | ✅ A real `systemd-inhibit --what=idle` lock was seen, `--check` passed with the live settings, and the running `codex remote-control` server was no longer counted as an agent |
+| Current suite on Linux, Python 3.12 (Ubuntu 24.04) | ✅ 126 unit tests passed |
+| Idle locks and agent servers on the real Ubuntu 24.04 instance (systemd 255) | ✅ A real `systemd-inhibit --what=idle` lock was seen, `--check` passed with the live settings, and the waiting `codex remote-control` server was not counted as an agent. The rule that a server counts once it is busy two checks in a row came later and has only been unit-tested |
 | Redesigned wake page and PIN eye toggle | ✅ Checked in Chromium at phone and desktop widths. Deployed controls verified on the live page. |
 | Manual stop and scoped permission | ✅ Confirmed stop passed with a simulated EC2 response. Live IAM simulation allowed only the configured instance, and cancelling kept it running. |
 | JSON discovery, authenticated status and stop confirmation | ✅ Live discovery listed all three actions, uptime matched Linux, and an unconfirmed stop returned `400`. |

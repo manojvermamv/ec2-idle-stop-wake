@@ -561,7 +561,7 @@ def summary(instance, state):
     address = public or private
     ready = state == "running" and bool(address)
     data = {"state": state, "ready": ready, "publicIp": public, "privateIp": private,
-            "sshUser": os.environ.get("SSH_USER", "ubuntu")}
+            "sshUser": os.environ["SSH_USER"]}
     if ready:
         data["ssh"] = f"ssh {data['sshUser']}@{address}"
     return data

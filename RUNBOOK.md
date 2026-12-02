@@ -249,12 +249,11 @@ Don't worry, you can always get back in. The way back is your **AWS account acce
 
 Do the steps in this order, so nothing is left behind.
 
-1. **On the instance** (it must be running), in `~/ec2-idle-stop-wake/src`:
+1. **On the instance** (it must be running), in the `src` folder of the project you downloaded:
    ```bash
    bash install_guest.sh --uninstall --purge
-   cd ~ && rm -rf ~/ec2-idle-stop-wake
    ```
-   `--purge` also deletes the settings file and saved state. Without it, the settings stay and a later install reuses them.
+   It prints where the downloaded folder is, so you can delete it afterwards. `--purge` also deletes the settings file and saved state. Without it, the settings stay and a later install reuses them.
 2. **Detach the role the stack created.** In CloudShell or the console (EC2 → your instance → **Actions → Security → Modify IAM role** → remove the role). Skip this if the stack used your own existing role.
    ```bash
    aws ec2 describe-iam-instance-profile-associations --filters Name=instance-id,Values=<INSTANCE_ID> \

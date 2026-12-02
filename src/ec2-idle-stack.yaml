@@ -4,11 +4,11 @@ Description: EC2 idle timer, wake page and optional schedule and alerts.
 Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
-      - Label: {default: "Basic (instance, PIN and email)"}
-        Parameters: [InstanceId, WakePin, NotificationEmail]
+      - Label: {default: "Basic (instance, PIN, login name and email)"}
+        Parameters: [InstanceId, WakePin, SshUser, NotificationEmail]
       - Label: {default: Advanced (all optional)}
         Parameters: [WorkHoursStart, WarnMinutes, StopMinutes, BackupAlarmHours, EnableSessionManager,
-                     InstanceRoleName, EbsKmsKeyArn, SshUser]
+                     InstanceRoleName, EbsKmsKeyArn]
 
 Parameters:
   InstanceId:
@@ -26,9 +26,9 @@ Parameters:
     Description: Optional customer-managed KMS key for the instance's EBS volumes.
   SshUser:
     Type: String
-    Default: ubuntu
     AllowedPattern: "^[a-z_][a-z0-9_-]{0,31}$"
-    Description: Login name shown in the SSH command on the wake page.
+    ConstraintDescription: The instance's login name, in lower case.
+    Description: Login name shown in the SSH command on the wake page, e.g. ubuntu, ec2-user or admin. It depends on the instance's system image.
   WakePin:
     Type: String
     NoEcho: true
@@ -809,7 +809,7 @@ Resources:
               address = public or private
               ready = state == "running" and bool(address)
               data = {"state": state, "ready": ready, "publicIp": public, "privateIp": private,
-                      "sshUser": os.environ.get("SSH_USER", "ubuntu")}
+                      "sshUser": os.environ["SSH_USER"]}
               if ready:
                   data["ssh"] = f"ssh {data['sshUser']}@{address}"
               return data

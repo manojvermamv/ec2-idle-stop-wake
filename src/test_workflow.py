@@ -277,7 +277,7 @@ class ActivityTests(Case):
         return patch.object(ec2_idle, "run", side_effect=fake)
 
     def test_counts_only_open_remote_sessions(self):
-        listing = "1 1000 ubuntu\n2 1000 ubuntu\nc3 1000 ubuntu tty1\n4 0 root\n"
+        listing = "1 1000 alice\n2 1000 alice\nc3 1000 alice tty1\n4 0 root\n"
         details = {"1": completed(0, "Remote=yes\nState=active\n"),
                    "2": completed(0, "Remote=yes\nState=closing\n"),
                    "c3": completed(0, "Remote=no\nState=active\n"),
@@ -482,7 +482,7 @@ class WatchTests(Case):
                 ("pip3", "install", "numpy"), ("python3", "-m", "pip", "install", "numpy"),
                 ("docker", "build", "-t", "x", "."), ("docker", "buildx", "build", "."),
                 ("node", "/usr/lib/node_modules/npm/bin/npm-cli.js", "run", "build"),
-                ("python3", "train.py", "--epochs", "3"), ("python3.11", "/home/u/finetune_llm.py"),
+                ("python3", "train.py", "--epochs", "3"), ("python3.11", "/srv/jobs/finetune_llm.py"),
                 ("python", "-m", "trainer.main")]
         for argv in jobs:
             with self.subTest(argv=argv):
@@ -520,22 +520,43 @@ class WatchTests(Case):
         self.assertEqual(ec2_idle.classify(["python3", "/usr/local/bin/aider", "--model", "x"]), ("agents", "aider"))
         self.assertEqual(ec2_idle.classify(["codex", "exec"]), ("agents", "codex"))
 
-    def test_agent_servers_waiting_for_work_do_not_count(self):
+    def test_agent_servers_are_told_apart_from_agents(self):
         found = ec2_idle.classify
-        # Real command lines from a host that never stopped: the Codex server counted as a working agent.
-        self.assertIsNone(found(["/home/ubuntu/.local/bin/codex", "-c",
-                                 'openai_base_url="http://127.0.0.1:46629/backend-api/codex"', "remote-control"]))
-        self.assertIsNone(found(["/home/ubuntu/.local/bin/agy", "remote-control", "serve"]))
-        self.assertIsNone(found(["python3", "/home/ubuntu/mycodex/bin/mycodex", "__remote-serve"]))
-        for argv in (["codex", "app-server"], ["codex", "mcp-server"], ["codex", "login"],
-                     ["node", "/usr/local/bin/claude", "mcp", "serve"], ["claude", "remote-control"]):
+        # Command lines as seen on a real host. The Codex server runs from boot and does the work of every remote request.
+        self.assertEqual(found(["/opt/tools/bin/codex", "-c",
+                                'base_url="http://127.0.0.1:8080/api"', "remote-control"]),
+                         ("agents", "codex server"))
+        self.assertIsNone(found(["/opt/tools/bin/othertool", "remote-control", "serve"]))       # not a watched name
+        self.assertIsNone(found(["python3", "/opt/tools/bin/wrapper", "__remote-serve"]))
+        for name, argv in (("codex", ["codex", "app-server"]), ("codex", ["codex", "mcp-server"]),
+                           ("codex", ["codex", "login"]), ("claude", ["claude", "remote-control"]),
+                           ("claude", ["node", "/usr/local/bin/claude", "mcp", "serve"])):
             with self.subTest(argv=argv):
-                self.assertIsNone(found(argv))
-        # Agents doing work still count, including a prompt that merely contains a server word.
+                self.assertEqual(found(argv), ("agents", name + " server"))
+        # Agents doing work are plain agents, including a prompt that merely contains a server word.
         self.assertEqual(found(["codex", "exec", "fix the tests"]), ("agents", "codex"))
         self.assertEqual(found(["claude", "-p", "serve the docs folder"]), ("agents", "claude"))
-        self.add("codex", "-c", "x=1", "remote-control", cpu=1000)
-        self.assertIsNone(self.busy())
+
+    def test_an_agent_server_counts_only_while_busy_two_checks_in_a_row(self):
+        folder = self.add("codex", "-c", "x=1", "remote-control", cpu=1000)
+
+        def use(before, after):
+            (folder / "stat").write_text((folder / "stat").read_text().replace(" %d " % before, " %d " % after))
+
+        self.assertIsNone(self.busy())                 # first look: a server is not new work, unlike a fresh agent
+        self.assertIsNone(self.busy())                 # waiting for requests
+        use(1000, 1100)
+        self.assertIsNone(self.busy())                 # one busy minute alone is background noise
+        self.assertIsNone(self.busy())                 # quiet again: the noise never counted
+        use(1100, 1200)
+        self.assertIsNone(self.busy())                 # a request starts
+        use(1200, 1300)
+        self.assertEqual(self.busy(), "watched job: codex server")   # second busy check in a row: real work
+        use(1300, 1400)
+        self.assertEqual(self.busy(), "watched job: codex server")   # and it keeps counting while the work goes on
+        self.assertIsNone(self.busy())                 # the request is done
+        use(1400, 1500)
+        self.assertIsNone(self.busy())                 # the next busy minute starts from one again
 
     def test_wrapped_and_option_heavy_commands_are_found(self):
         found = ec2_idle.classify
@@ -1132,7 +1153,7 @@ class LambdaTests(Case):
         }):
             spec.loader.exec_module(self.module)
         self.enter(patch.dict(os.environ, {
-            "INSTANCE_ID": "i-test", "SSH_USER": "ubuntu",
+            "INSTANCE_ID": "i-test", "SSH_USER": "alice",
             "WAKE_PIN": self.PIN}))
         self.enter(contextlib.redirect_stdout(io.StringIO()))
 
@@ -1218,7 +1239,7 @@ class LambdaTests(Case):
         status, body, kind = self.form(f"pin={self.PIN}&action=wake")
         self.assertEqual((status, kind.split(";")[0]), (200, "text/plain"))
         for line in ("state: running", "ready: yes", "public_ip: 192.0.2.10",
-                     "ssh: ssh ubuntu@192.0.2.10", "progress:", "start requested, now pending"):
+                     "ssh: ssh alice@192.0.2.10", "progress:", "start requested, now pending"):
             self.assertIn(line, body)
         self.ec2.start_instances.assert_called_once_with(InstanceIds=["i-test"])
 
@@ -1571,9 +1592,9 @@ class TemplateTests(Case):
         names = [line.strip().rstrip(":") for line in section.splitlines()
                  if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":")]
         self.assertEqual(sorted(names), sorted([
-            "InstanceId", "WakePin", "NotificationEmail",       # Basic
+            "InstanceId", "WakePin", "SshUser", "NotificationEmail",   # Basic
             "WorkHoursStart", "WarnMinutes", "StopMinutes", "BackupAlarmHours",
-            "EnableSessionManager", "InstanceRoleName", "EbsKmsKeyArn", "SshUser"]))   # Advanced
+            "EnableSessionManager", "InstanceRoleName", "EbsKmsKeyArn"]))   # Advanced
 
     def outputs(self):
         template = (HERE / "ec2-idle-stack.yaml").read_text(encoding="utf-8")
