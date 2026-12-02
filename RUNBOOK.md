@@ -5,7 +5,7 @@
 > [!TIP]
 > **In short**
 > - **Start:** open your wake page and tap **Wake**.
-> - **Work:** as usual.
+> - **Check:** tap **Check status** to see the instance state, uptime and IP address. Use **Copy** next to the SSH command.
 > - **Stop:** close your connections. You get one warning email at 30 minutes. At 45 it stops, and you get one "stopped" email with your wake link. (An instance nobody uses stops about 50 minutes after it starts.)
 >
 > `<WAKE_URL>` is your wake page link (**WakePageUrl** in the stack's Outputs tab). `<PIN>` is the PIN you chose, in your password manager.
@@ -19,7 +19,7 @@
 | Start working | Open the wake page and tap **Wake**, or [use a terminal](#-wake-from-a-terminal-or-code). |
 | Check whether it's on | Wake page → **Check status**, or `curl -d pin=<PIN> <WAKE_URL>` |
 | Keep it on for a long job | Turn on the [ready-made long-job check](SETUP.md#step-4-install-the-idle-timer-on-the-instance) (`bash install_guest.sh --watch`), or [pause auto-stop](#-change-settings). |
-| Stop it right now | EC2 console → **Instance state → Stop instance**, or close everything and wait. |
+| Stop it right now | Wake page → **Check status** → **Stop instance**, then confirm. This disconnects users and interrupts running work. |
 | Fix a lock or a forgotten PIN | [Locked out or forgot the PIN](#-locked-out-or-forgot-the-pin) |
 | Wake it when the page fails | [Other ways to wake](#-if-waking-doesnt-work) |
 | Get a shell when SSH isn't open | Use the **Session Manager** tab (needs `EnableSessionManager`), or open a [temporary SSH rule](SETUP.md#step-4-install-the-idle-timer-on-the-instance) with `bash temp_ssh.sh open <INSTANCE_ID>` and close it afterwards. |
@@ -27,6 +27,12 @@
 | Get an email if my AWS bill goes over what I expect | [Set a spend alert](SETUP.md#-optional-set-a-spend-alert) |
 | Fix a problem | [Fix a problem](#-fix-a-problem) |
 | Remove everything | [Remove everything](#-remove-everything) |
+
+The eye button in the **Access PIN** field shows or hides what you typed. Use **Remember PIN on this device** only on a device you control.
+
+For a running instance managed by AWS Systems Manager, **Check status** shows **Uptime**, measured from the last Linux boot. It resets when Linux reboots. The API returns `uptimeSeconds` in JSON or `uptime_seconds` in text. If Systems Manager cannot get a fresh reading, the status still shows the EC2 state and reports that uptime is unavailable.
+
+A confirmed manual stop interrupts work even if the idle timer would keep the instance running. The idle timer's warning and stopped emails apply to automatic stops.
 
 ---
 
@@ -44,9 +50,9 @@ One command wakes the instance, waits until it's ready (up to 2 minutes), and te
 ```text
 state: running
 ready: yes
-public_ip: 3.25.10.20
-private_ip: 172.31.5.9
-ssh: ssh ubuntu@3.25.10.20
+public_ip: 203.0.113.24
+private_ip: <PRIVATE_IP>
+ssh: ssh ubuntu@203.0.113.24
 progress:
     0s  stopped
     2s  start requested, now pending
@@ -71,12 +77,13 @@ When `ready: yes` appears, run the `ssh:` line to connect.
 
 | Reply code | Meaning |
 |---|---|
-| `200` | Ready, or a status reply |
-| `202` | Still starting. Ask again. |
-| `409` | Stopping, shutting down or deleted |
+| `200` | State returned, or the requested state was reached |
+| `202` | Start or stop is in progress. Check status again. |
+| `409` | The instance state prevents the requested action. Check the response message. |
 | `403` | Wrong PIN |
 | `429` | Too many wrong PINs. The page is locked for 15 minutes. |
-| `503` | The wrong-tries counter is unavailable. Start the instance from the EC2 console. |
+| `502` | AWS rejected the stop request. Check the EC2 console. |
+| `503` | The wrong-tries counter is unavailable. Use the EC2 console. |
 | `405` | Wrong HTTP method. Use GET for the page or POST for the API. |
 | `400` | Bad request |
 
@@ -87,12 +94,22 @@ The progress lines arrive all together at the end. To watch live, repeat the sta
 <details>
 <summary>From code or an AI agent (JSON)</summary>
 
+Send `GET` with `Accept: application/json` to the wake URL to discover the API. The response lists the actions and fields without exposing instance details. To use an action, send `POST` to the same URL with `Content-Type: application/json` and `Accept: application/json`. Supply the PIN from your agent's secret store.
+
+| Action | JSON request | Result |
+|---|---|---|
+| Check status | `{"pin":"<PIN>","action":"status"}` | EC2 state, readiness, available IP addresses, and uptime when running. |
+| Wake | `{"pin":"<PIN>","action":"wake","wait":60}` | Starts a stopped instance and waits up to 60 seconds. Returns state and progress. |
+| Stop | `{"pin":"<PIN>","action":"stop","confirm":true}` | Requests a graceful shutdown. Use only when the user requests a stop. A `202` means the instance is stopping. Check status again to confirm it has stopped. |
+
+`ready` means EC2 is running and has an address. `uptimeSeconds` is whole seconds since Linux boot, or `null` if a fresh reading is unavailable. On a `429`, honor `retryAfterSeconds` before retrying.
+
 ```python
 import json, os, urllib.request
 body = json.dumps({"action": "wake", "pin": os.environ["EC2_WAKE_PIN"], "wait": 120}).encode()
 request = urllib.request.Request("<WAKE_URL>", data=body, headers={"content-type": "application/json"})
 print(json.load(urllib.request.urlopen(request, timeout=180)))
-# {"state": "running", "ready": true, "publicIp": "3.25.10.20", "ssh": "ssh ubuntu@3.25.10.20", "progress": [...]}
+# {"state": "running", "ready": true, "publicIp": "203.0.113.24", "ssh": "ssh ubuntu@203.0.113.24", "progress": [...]}
 ```
 
 ```js
@@ -196,7 +213,9 @@ If emails keep failing, the instance still stops after 3 tries, so it doesn't ru
 | `error: Wrong PIN. 4 tries left before a 15-minute lock.` | Check your password manager. After 5 wrong tries the page locks for 15 minutes. |
 | `error: Too many wrong PIN tries` | Wait the time it says (up to 15 minutes), then use the right PIN. The lock ends by itself. It's shared by everyone, so someone else's wrong guesses can lock you out too. If you can't wait, [clear the lock](#-locked-out-or-forgot-the-pin) or start the instance from the EC2 console. If you forgot the PIN, [set a new one](#-locked-out-or-forgot-the-pin). |
 | It shows `pending`, then back to `stopped` | Check the reason in the EC2 console. If your disk uses your own encryption key, set `EbsKmsKeyArn` in the stack. A capacity shortage usually clears on retry. |
-| `409` for a long time | The instance is stuck stopping. Use **Force stop** in the EC2 console. |
+| **Uptime** shows **Unavailable** | In Systems Manager, verify the instance is online as a managed node. Check its SSM agent and instance role ([Setup Step 2](SETUP.md#step-2-create-the-aws-pieces)). |
+| Stop returns `502` | Check EC2 stop protection, the Lambda role's `ec2:StopInstances` permission for this instance, and any AWS Organizations controls that apply to it. |
+| `409` during a transition | Check status again. If the instance remains stuck, check its state and events in the EC2 console. |
 | `ready: yes`, but SSH times out | Your security group must allow your IP on port 22. Without a fixed IP, use the new address shown. |
 | SSH warns that the host key changed | The IP changed. Use the automatic SSH setup, which handles this ([Setup Step 5](SETUP.md#step-5-choose-how-you-connect)). |
 | `AccessDenied` on things that used to work | Check your spend limit in **AWS Settings → Billing**. A paused project can't start instances, and only a project owner can change the limit. To get an email *before* you reach it, [set a spend alert](SETUP.md#-optional-set-a-spend-alert). |
@@ -241,7 +260,7 @@ Do the steps in this order, so nothing is left behind.
      --query 'IamInstanceProfileAssociations[0].AssociationId' --output text
    aws ec2 disassociate-iam-instance-profile --association-id <ASSOCIATION_ID>
    ```
-3. **Delete the stack:** CloudFormation → `ec2-idle` → **Delete**. This removes the wake page, email topic, alarm and the role it created.
+3. **Delete the stack:** CloudFormation → `ec2-idle` → **Delete**. This removes the wake page and API, uptime document, and any email topic, alarm or role the stack created.
 4. **If you opened a temporary SSH rule,** close it: `bash temp_ssh.sh close <INSTANCE_ID>`.
 5. **If you made a fixed IP for this,** release it, because it costs money until you do:
    - `aws ec2 disassociate-address --public-ip <IP>`

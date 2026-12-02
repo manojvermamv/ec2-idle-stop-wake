@@ -884,13 +884,13 @@ class WakeClientTests(Case):
 
     def test_command_line_wiring(self):
         pin_file = Path(self.enter(tempfile.TemporaryDirectory()), "pin")
-        pin_file.write_text("1234\n", encoding="utf-8")
+        pin_file.write_text("FixturePin7\n", encoding="utf-8")
         out = self.enter(contextlib.redirect_stdout(io.StringIO()))
         with patch.object(ec2_up, "wait_for_ssh", return_value=("192.0.2.10", MagicMock())) as waiting:
             ec2_up.main(["https://wake.example", "203.0.113.5", "2222", "--pin-file", str(pin_file),
                          "--check"])
         args = waiting.call_args[0][0]
-        self.assertEqual((args.pin, args.host, args.port), ("1234", "203.0.113.5", 2222))
+        self.assertEqual((args.pin, args.host, args.port), ("FixturePin7", "203.0.113.5", 2222))
         self.assertIn("192.0.2.10:2222", out.getvalue())
         with patch.dict(os.environ, {"EC2_WAKE_PIN": ""}), self.assertRaises(SystemExit):
             self.enter(contextlib.redirect_stderr(io.StringIO()))
@@ -976,7 +976,7 @@ class FakeDynamo:
 
 
 class LambdaTests(Case):
-    PIN = "1234"
+    PIN = "FixturePin7"
 
     def setUp(self):
         class ClientError(Exception):
@@ -991,8 +991,10 @@ class LambdaTests(Case):
         spec = importlib.util.spec_from_file_location("wake_ec2", HERE / "wake_ec2.py")
         self.module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {
-            "boto3": SimpleNamespace(client=lambda service: {"ec2": self.ec2, "dynamodb": self.ddb}[service]),
-            "botocore.exceptions": SimpleNamespace(ClientError=ClientError),
+            "boto3": SimpleNamespace(client=lambda service, **opts: {
+                "ec2": self.ec2, "dynamodb": self.ddb, "ssm": Mock()}[service]),
+            "botocore.config": SimpleNamespace(Config=Mock()),
+            "botocore.exceptions": SimpleNamespace(BotoCoreError=OSError, ClientError=ClientError),
         }):
             spec.loader.exec_module(self.module)
         self.enter(patch.dict(os.environ, {
@@ -1007,7 +1009,7 @@ class LambdaTests(Case):
         return result["statusCode"], json.loads(result["body"])
 
     def state(self, name, ip=None):
-        instance = {"State": {"Name": name}, "PrivateIpAddress": "10.0.0.5"}
+        instance = {"State": {"Name": name}, "PrivateIpAddress": "198.51.100.5"}
         if ip:
             instance["PublicIpAddress"] = ip
         self.ec2.describe_instances.return_value = {"Reservations": [{"Instances": [instance]}]}
@@ -1023,7 +1025,7 @@ class LambdaTests(Case):
     def states(self, *steps):
         replies = []
         for name, ip in steps:
-            instance = {"State": {"Name": name}, "PrivateIpAddress": "10.0.0.5"}
+            instance = {"State": {"Name": name}, "PrivateIpAddress": "198.51.100.5"}
             if ip:
                 instance["PublicIpAddress"] = ip
             replies.append({"Reservations": [{"Instances": [instance]}]})
@@ -1038,11 +1040,40 @@ class LambdaTests(Case):
         result = self.get("text/html,application/xhtml+xml")
         self.assertIn("text/html", result["headers"]["content-type"])
         self.assertIn("<title>Wake EC2</title>", result["body"])
+        self.assertIn("<dt>Uptime</dt>", result["body"])
         result = self.get("*/*")
         self.assertIn("text/plain", result["headers"]["content-type"])
         self.assertIn("curl -d pin=YOUR_PIN -d action=wake "
-                      "https://abc.lambda-url.test-region.on.aws/", result["body"])
+                      "<WAKE_URL>", result["body"])
+        self.assertNotIn("abc.lambda-url.test-region.on.aws", result["body"])
         self.ec2.describe_instances.assert_not_called()
+
+    def test_agents_can_discover_json_actions_without_a_pin_or_instance_access(self):
+        result = self.get("application/json")
+        self.assertEqual(result["statusCode"], 200)
+        self.assertEqual(result["headers"]["content-type"], "application/json")
+        spec = json.loads(result["body"])
+        self.assertEqual(spec["request"]["method"], "POST")
+        self.assertEqual(set(spec["actions"]), {"status", "wake", "stop"})
+        self.assertEqual(spec["actions"]["stop"]["required"], {"confirm": True})
+        self.assertIn("uptimeSeconds", spec["actions"]["status"]["response"])
+        self.assertNotIn(self.PIN, result["body"])
+        self.ec2.describe_instances.assert_not_called()
+        self.ec2.start_instances.assert_not_called()
+        self.ec2.stop_instances.assert_not_called()
+
+    def test_unauthenticated_requests_do_not_expose_connection_details(self):
+        details = {"INSTANCE_ID": "i-fixture", "SSH_USER": "fixture-user", "UPTIME_DOCUMENT": "FixtureDocument"}
+        self.state("running", "192.0.2.10")
+        with patch.dict(os.environ, details):
+            status, rejected = self.post({"pin": "wrong", "action": "status"})
+            self.assertEqual(status, 403)
+            bodies = [self.get("text/html")["body"], self.get("text/plain")["body"], json.dumps(rejected)]
+        for body in bodies:
+            for value in [*details.values(), self.PIN, "192.0.2.10"]:
+                self.assertNotIn(value, body)
+        self.ec2.describe_instances.assert_not_called()
+        self.module.ssm.send_command.assert_not_called()
 
     def test_terminal_wake_waits_and_prints_readable_progress(self):
         self.enter(patch.object(self.module.time, "sleep"))
@@ -1099,8 +1130,64 @@ class LambdaTests(Case):
     def test_status_returns_addresses_and_never_starts(self):
         self.state("stopped")
         status, data = self.post({"action": "status", "pin": self.PIN})
-        self.assertEqual((status, data["state"], data["privateIp"]), (200, "stopped", "10.0.0.5"))
+        self.assertEqual((status, data["state"], data["privateIp"]), (200, "stopped", "198.51.100.5"))
         self.ec2.start_instances.assert_not_called()
+
+    def test_running_status_returns_fresh_guest_uptime_in_json_and_text(self):
+        self.state("running")
+        ssm = Mock()
+        ssm.send_command.return_value = {"Command": {"CommandId": "sample"}}
+        ssm.get_command_invocation.side_effect = [self.error("InvocationDoesNotExist"),
+            {"Status": "Success", "StandardOutputContent": "3661.75 5168.20\n"},
+            {"Status": "Success", "StandardOutputContent": "12.45 16.20\n"}]
+        with patch.object(self.module, "ssm", ssm, create=True), \
+                patch.object(self.module.time, "sleep"), \
+                patch.dict(os.environ, {"UPTIME_DOCUMENT": "GuestUptime"}):
+            status, data = self.post({"action": "status", "pin": self.PIN})
+            self.assertEqual((status, data.get("uptimeSeconds")), (200, 3661))
+            status, body, _ = self.form(f"action=status&pin={self.PIN}")
+            self.assertEqual(status, 200)
+            self.assertIn("uptime_seconds: 12\n", body)
+        ssm.send_command.assert_called_with(InstanceIds=["i-test"], DocumentName="GuestUptime",
+                                            TimeoutSeconds=30)
+        ssm.get_command_invocation.assert_called_with(CommandId="sample", InstanceId="i-test")
+        self.ec2.start_instances.assert_not_called()
+
+    def test_uptime_failure_leaves_ec2_status_available(self):
+        self.state("running")
+        ssm = Mock()
+        ssm.send_command.side_effect = self.error("InvalidInstanceId")
+        with patch.object(self.module, "ssm", ssm, create=True), \
+                patch.dict(os.environ, {"UPTIME_DOCUMENT": "GuestUptime"}):
+            status, data = self.post({"action": "status", "pin": self.PIN})
+        self.assertEqual((status, data["state"]), (200, "running"))
+        self.assertIn("uptimeSeconds", data)
+        self.assertIsNone(data["uptimeSeconds"])
+
+    def test_uptime_times_out_while_the_guest_is_pending(self):
+        self.state("running")
+        self.module.ssm.send_command.return_value = {"Command": {"CommandId": "sample"}}
+        self.module.ssm.get_command_invocation.return_value = {"Status": "Pending"}
+        with patch.object(self.module.time, "monotonic", side_effect=[0, 1, 8]), \
+                patch.object(self.module.time, "sleep"), \
+                patch.dict(os.environ, {"UPTIME_DOCUMENT": "GuestUptime"}):
+            status, body, _ = self.form(f"action=status&pin={self.PIN}")
+        self.assertEqual(status, 200)
+        self.assertIn("uptime_seconds: unavailable\n", body)
+        self.module.ssm.get_command_invocation.assert_called_once()
+
+    def test_uptime_is_only_requested_on_authenticated_running_status(self):
+        self.state("stopped")
+        ssm = Mock()
+        with patch.object(self.module, "ssm", ssm, create=True), \
+                patch.dict(os.environ, {"UPTIME_DOCUMENT": "GuestUptime"}):
+            _, data = self.post({"action": "status", "pin": self.PIN})
+            self.assertEqual(data["state"], "stopped")
+            self.assertNotIn("uptimeSeconds", data)
+            self.state("running")
+            self.assertEqual(self.post({"action": "status", "pin": "wrong"})[0], 403)
+            self.assertEqual(self.post({"action": "wake", "pin": self.PIN})[0], 200)
+        ssm.send_command.assert_not_called()
 
     def test_wake_starts_a_stopped_instance(self):
         self.state("stopped")
@@ -1115,6 +1202,47 @@ class LambdaTests(Case):
         status, data = self.post({"action": "wake", "pin": self.PIN})
         self.assertEqual((status, data["publicIp"]), (200, "192.0.2.10"))
         self.ec2.start_instances.assert_not_called()
+
+    def test_stop_requires_a_valid_pin_and_confirmation(self):
+        self.state("running")
+        for fields, expected in (({"pin": "wrong", "confirm": True}, 403),
+                                 ({"pin": self.PIN}, 400),
+                                 ({"pin": self.PIN, "confirm": False}, 400)):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.post({"action": "stop", **fields})[0], expected)
+        self.ec2.describe_instances.assert_not_called()
+        self.ec2.stop_instances.assert_not_called()
+
+    def test_confirmed_stop_requests_a_graceful_stop_for_the_configured_instance(self):
+        self.state("running")
+        self.ec2.stop_instances.return_value = {"StoppingInstances": [
+            {"CurrentState": {"Name": "stopping"}}]}
+        status, data = self.post({"action": "stop", "pin": self.PIN, "confirm": True,
+                                  "instanceId": "i-other"})
+        self.assertEqual((status, data["state"], data["ready"]), (202, "stopping", False))
+        self.ec2.stop_instances.assert_called_once_with(InstanceIds=["i-test"])
+        self.ec2.start_instances.assert_not_called()
+
+    def test_stop_reports_non_running_states_without_sending_a_stop_request(self):
+        for state, expected in (("stopped", 200), ("stopping", 202), ("pending", 409)):
+            with self.subTest(state=state):
+                self.state(state)
+                status, data = self.post({"action": "stop", "pin": self.PIN, "confirm": True})
+                self.assertEqual((status, data["state"]), (expected, state))
+        self.ec2.stop_instances.assert_not_called()
+
+    def test_stop_handles_a_state_change_between_check_and_request(self):
+        self.states(("running", None), ("stopping", None))
+        self.ec2.stop_instances.side_effect = self.error("IncorrectInstanceState")
+        status, data = self.post({"action": "stop", "pin": self.PIN, "confirm": True})
+        self.assertEqual((status, data["state"]), (202, "stopping"))
+
+    def test_stop_reports_an_aws_rejection(self):
+        self.state("running")
+        self.ec2.stop_instances.side_effect = self.error("OperationNotPermitted")
+        status, data = self.post({"action": "stop", "pin": self.PIN, "confirm": True})
+        self.assertEqual(status, 502)
+        self.assertIn("AWS rejected", data["error"])
 
     def test_transitional_states_and_races(self):
         self.state("stopping")
@@ -1159,6 +1287,8 @@ class LambdaTests(Case):
     def test_page_has_a_pin_field_and_one_tap_bookmark(self):
         page = self.get("text/html")["body"]
         self.assertIn('id="pin"', page)
+        self.assertIn('id="pin" type="password"', page)
+        self.assertIn('aria-label="Show PIN" aria-controls="pin"', page)
         self.assertIn("location.hash", page)
         self.assertNotIn("YOUR_WAKE_KEY", page)
 
@@ -1286,6 +1416,19 @@ class SpendAlertDocsTests(Case):
             with self.subTest(doc=path.name):
                 self.assertFalse(re.search(r"(?<![\w.-])\d{12}(?![\w.-])", path.read_text(encoding="utf-8")))
 
+    def test_documentation_uses_reserved_ip_address_examples(self):
+        import ipaddress
+        reserved = tuple(ipaddress.ip_network(network) for network in
+                         ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "127.0.0.0/8"))
+        for path in sorted(HERE.parent.glob("*.md")):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                for match in re.findall(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", line):
+                    if match == "0.0.0.0":   # a bind address or the all-IPv4 CIDR
+                        continue
+                    address = ipaddress.ip_address(match)
+                    self.assertTrue(any(address in network for network in reserved),
+                                    f"{path.name}:{number} needs a documentation IP or a placeholder")
+
 
 class TemplateTests(Case):
     def test_the_stack_form_stays_small(self):
@@ -1345,7 +1488,9 @@ class TemplateTests(Case):
         self.assertIn("Default: 0\n", section + "\n")
 
     def test_template_embeds_the_current_lambda_code(self):
-        lines = (HERE / "ec2-idle-stack.yaml").read_text(encoding="utf-8").splitlines()
+        template = (HERE / "ec2-idle-stack.yaml").read_bytes()
+        self.assertLessEqual(len(template), 51200, "the template must fit CloudFormation's inline upload limit")
+        lines = template.decode("utf-8").splitlines()
         start = next(i for i, line in enumerate(lines) if line.strip() == "ZipFile: |") + 1
         block = []
         for line in lines[start:]:

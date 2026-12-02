@@ -453,7 +453,7 @@ def minutes(seconds):
 
 
 def label(cfg, ctx):
-    """A friendly name for emails, for example 'ubuntu-cp (i-0abc...)'."""
+    """A friendly name for emails, for example 'example-workspace (<INSTANCE_ID>)'."""
     name = cfg.name or (ctx or {}).get("name", "")
     instance = (ctx or {}).get("instance_id", "your EC2 instance")
     return f"{name} ({instance})" if name else instance

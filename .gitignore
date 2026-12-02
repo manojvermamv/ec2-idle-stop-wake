@@ -1,2 +1,8 @@
 __pycache__/
 *.pyc
+/.codex-attachments/
+.env
+.env.*
+!.env.example
+*.pem
+ec2-wake.pin

@@ -6,7 +6,7 @@
 > **In short**
 > - Two small helpers do all the work:
 >   - one **inside the instance**, which stops it when idle;
->   - one **in AWS**, which starts it when you ask.
+>   - one **in AWS**, which checks status, starts it, or stops it when you ask.
 > - Neither needs your computer.
 > - You don't need this page to use the project. It explains the idea and the reasons behind each choice.
 
@@ -18,7 +18,7 @@
 |---|---|
 | Set up once, then forget it | One AWS stack file plus one installer run on the instance. |
 | Nothing runs on your computer | Waking runs in AWS. Stopping runs inside the instance. |
-| Never cut off real work | Only real connections and declared long jobs count, and it checks once more right before stopping. |
+| Protect work from auto-stop | The idle timer checks for open sessions and configured jobs again just before stopping. |
 | Never waste money silently | A broken email can't stop the shutdown, failed stops are retried, and an optional backup alarm can watch the timer. |
 | Usable from anywhere | Browser, phone, any terminal, code or AI agent, with no AWS login and nothing to install. |
 
@@ -33,11 +33,14 @@ flowchart TB
         SCH["⏰ Work-hours start<br/>EventBridge Scheduler (optional)"]
         SNS["✉️ Warning and stopped emails<br/>SNS"]
         CW["🧯 Backup alarm, optional<br/>CloudWatch"]
+        SSM["⏱️ Linux uptime<br/>Systems Manager"]
     end
     subgraph Box["🖥️ Your EC2 instance"]
         TIMER["⏱️ Timer, every minute"] --> PY["ec2_idle.py"]
     end
-    URL -->|start| Box
+    URL -->|status, start, manual stop| Box
+    URL -->|read uptime| SSM
+    SSM -->|read /proc/uptime| Box
     SCH -->|start| Box
     PY -->|send warning| SNS
     PY -->|stop itself| Box
@@ -47,7 +50,7 @@ flowchart TB
 | Piece | Lives in | Runs when | Allowed to |
 |---|---|---|---|
 | Idle timer (`ec2_idle.py`) | The instance | Every minute, starting 5 minutes after boot | Stop **its own** instance and send **its own** emails (one warning, one "stopped", and one short monthly "still working" note) |
-| Wake page (`wake_ec2.py`) | AWS Lambda | You open it, or call it with your PIN | Look up instances, start **this** instance, and keep its small wrong-PIN counter |
+| Wake page and API (`wake_ec2.py`) | AWS Lambda | You open the page or call the API | Describe EC2 and, after PIN validation, start or stop **this** instance and read its uptime. DynamoDB tracks wrong PINs. |
 | Work-hours start | AWS EventBridge Scheduler | On your timetable | Start **this** instance |
 | Backup alarm (optional, off by default) | AWS CloudWatch | CPU stays under 3% for the hours you chose while running | Email you |
 | SSH helper (`ec2_up.py`) | Your computer, optional | You run `ssh` | Try the address first. If it doesn't answer, ask the wake page to start the instance, wait, then connect. |
@@ -73,9 +76,9 @@ stateDiagram-v2
 ```
 
 **Safety rules**
-- ❓ **When unsure, it stays on.** Any error in a check restarts the idle clock instead of moving toward a stop.
+- ❓ **When an activity check reports an error, it stays on.** The error restarts the idle clock.
 - ⏱️ **Long gaps restart the clock.** Checks delayed by a busy host still count. Two checks more than 5 minutes apart (after a pause, for example) start the count over.
-- ✉️ **You always get the full warning time.** The 15 minutes count from when the email was actually sent.
+- ✉️ **The idle stop allows time after the warning step.** With the defaults, the timer waits at least 15 minutes after that step, including when the email is skipped.
 - 🧯 **Email trouble can't block the stop.** After 3 failed emails in a row, it stops without one. The "stopped" email is sent after the stop request, so it can never delay it.
 - 📬 **Quiet inbox.** At most one warning email per hour, even if you connect and disconnect several times, and one "stopped" email per stop.
 - 🩺 **A monthly "still working" note.** The first check of each new month (UTC) sends one short email, so silence never hides a broken timer. The month is saved only after AWS accepts the email, a failed send is retried at most once a day, and it never touches the stop. Turn it off with `--monthly-email off`. That is one email a month, far below the free allowance.
@@ -90,6 +93,8 @@ stateDiagram-v2
 | Builds, busy AI agents and training runs, if you turned on `--watch` | Web apps used without an SSH login |
 | Anything your own long-job check (probe) reports as busy | Background jobs that neither check covers |
 | | An AI agent left open and idle, or a build or training run older than 12 hours |
+
+The timer logs the first blocker it finds. It checks remote login sessions, Session Manager, watched jobs, then the custom probe. The probe returns 0 for busy, 1 for idle, and another exit status for an error. An enabled or running service keeps the instance on only if a configured check reports it as busy.
 
 The ready-made check (`--watch`) reads the process list from `/proc`, so it starts no other program and needs nothing installed. It only lists commands that finish (`npm run build` yes, `npm start` no) and skips zombie and stopped processes. A newly started agent counts once, and after that only while its processor time grows between two checks, and the timer never counts itself or its installer. It is best effort, so use your own probe for anything it doesn't recognise.
 
@@ -156,9 +161,14 @@ sequenceDiagram
 |---|---|---|
 | A browser | The wake page, which shows each step as it happens | The page keeps checking by itself |
 | A terminal (`curl -d …`) | Easy-to-read text | Up to 2 minutes |
-| Code (JSON) | JSON | Only if you ask, up to 150 seconds |
+| Code (JSON) | Status, wake or stop response | Only wake accepts a wait time, up to 150 seconds |
+| `GET` with `Accept: application/json` | The API actions and response fields | – |
 | `curl <WAKE_URL>` with nothing else | Instructions | – |
-| The schedule | Starts the instance directly | – |
+| The schedule | Starts the instance directly through EC2 | – |
+
+**Check status** returns the EC2 state and available addresses. `ready` means EC2 is running and has an address. The optional SSH helper attempts a TCP connection before handing it to SSH. When the running instance is online in Systems Manager, the Lambda uses a fixed command document to read `/proc/uptime`.
+
+**Stop instance** appears while EC2 is running. The page prompts for confirmation, and the JSON API requires `confirm: true`. The Lambda requests a graceful stop for the configured instance. This manual action takes effect regardless of idle activity. See the [JSON requests](RUNBOOK.md#-wake-from-a-terminal-or-code).
 
 ---
 
@@ -166,10 +176,10 @@ sequenceDiagram
 
 | Choice | Why | Not chosen |
 |---|---|---|
-| A public link protected by a short PIN | It works on any device with no AWS login. The worst a stranger with the PIN can do is start it, and it stops again by itself. | AWS-signed requests, which need AWS tools and logins that expire. |
-| 5 wrong tries lock the page for 15 minutes | About 480 guesses a day at most, so a short PIN is slow to guess (a longer mix is safer). A tiny table counts the tries, and if it can't, the page stays closed. | A long random key, which is a pain to type and move around. |
+| A public endpoint with PIN-protected actions | A valid PIN lets the caller start or stop EC2 and see status and connection details. SSH and Session Manager use their own credentials. | AWS-signed requests that need AWS credentials. |
+| Five wrong tries lock the page for 15 minutes | A shared DynamoDB counter limits guesses. The page denies requests if the counter is unavailable. | Per-user accounts or IP-based limits. |
 | Recovery uses your AWS sign-in, not a second secret | If the PIN is forgotten or the page is locked, you clear the lock (the stack's **ClearLockCommand** output deletes the counter) or set a new PIN by updating the stack. Both need AWS account access, which already guards everything else. The PIN is never read back, and the lock stays at 5 tries for 15 minutes. | An emailed reset link or a recovery code. Those add a way in for anyone who gets the email or loses the code. |
-| The PIN is stored as a hidden stack setting | Hashing a short PIN adds no real protection, and setup stays one simple step. | A hash you had to compute by hand. |
+| CloudFormation masks the PIN parameter | The Lambda reads it from its environment. Access to Lambda configuration must be restricted. | A separate secret store. |
 | The timer talks to AWS directly | Nothing extra to install on the instance. | Installing the AWS command-line tools. |
 | Only logged-in sessions count | Internet scanners can't keep it awake. | Counting any network connection. |
 | The backup alarm only emails | Quiet editing uses little CPU, so an automatic stop could cut you off. | Stopping automatically on low CPU. |

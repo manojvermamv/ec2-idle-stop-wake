@@ -1,15 +1,4 @@
-"""Wake page and wake API for one EC2 instance, served by a Lambda Function URL.
-
-Browsers get a web page. Terminals and code POST to the same URL:
-
-    curl -d pin=YOUR_PIN -d action=wake URL     (waits, then prints readable progress)
-    curl -d pin=YOUR_PIN URL                    (status only)
-
-Form posts and "accept: text/plain" get "name: value" text. JSON posts and
-"accept: application/json" get JSON. The PIN is compared with WAKE_PIN. A few
-wrong tries lock the page for a while (state kept in a small DynamoDB table),
-so even a short PIN cannot be guessed. The PIN can only start the instance.
-"""
+"""Lambda Function URL for the PIN-protected EC2 wake, stop and status API."""
 
 import base64
 import hmac
@@ -19,14 +8,18 @@ import time
 import urllib.parse
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 ec2 = boto3.client("ec2")
 ddb = boto3.client("dynamodb")
+ssm = boto3.client("ssm", config=Config(connect_timeout=2, read_timeout=2,
+                                        retries={"total_max_attempts": 1}))
 
 POLL_SECONDS = 4
 MAX_WAIT_SECONDS = 150
 TEXT_WAKE_WAIT = 120
+UPTIME_WAIT_SECONDS = 8
 ENDED = {"shutting-down", "terminated"}
 
 HEADERS = {
@@ -39,18 +32,27 @@ HEADERS = {
 HELP = """EC2 wake API
 
 Wake and wait until ready (prints progress, IP and SSH command):
-  curl -d pin=YOUR_PIN -d action=wake {url}
+  curl -d pin=YOUR_PIN -d action=wake <WAKE_URL>
 
 Status only:
-  curl -d pin=YOUR_PIN {url}
+  curl -d pin=YOUR_PIN <WAKE_URL>
 
-Options: action=status|wake, wait=SECONDS (0-150, text wake default 120),
-format=text|json. Windows PowerShell: use curl.exe, or
-  Invoke-RestMethod -Method Post -Uri {url} -Body @{{pin='YOUR_PIN'; action='wake'}}
-Exit-code friendly: add curl -f to fail on a wrong PIN or a blocked wake.
-A few wrong PIN tries lock the page for a while.
-One-tap bookmark: {url}#YOUR_PIN
+GET with Accept: application/json lists the JSON actions, including stop.
+Options: wait=0-150 seconds (text wake default 120), format=text|json.
+One-tap bookmark: <WAKE_URL>#YOUR_PIN
 """
+
+INSTANCE_FIELDS = ["state", "ready", "publicIp", "privateIp", "sshUser", "ssh"]
+API = {
+    "request": {"method": "POST", "contentType": "application/json", "required": ["pin"],
+                "defaultAction": "status"},
+    "actions": {
+        "status": {"response": INSTANCE_FIELDS + ["uptimeSeconds"]},
+        "wake": {"optional": {"wait": "0 to 150 seconds"}, "response": INSTANCE_FIELDS + ["progress", "message"]},
+        "stop": {"required": {"confirm": True}, "response": ["state", "ready", "message"]},
+    },
+    "errors": ["error", "retryAfterSeconds"],
+}
 
 PAGE = """<!doctype html>
 <html lang="en">
@@ -59,60 +61,152 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wake EC2</title>
 <style>
-:root { color-scheme: light dark; --bg: #f6f7f9; --card: #fff; --text: #16191f; --muted: #5f6b7a;
-  --accent: #0972d3; --ok: #037f0c; --warn: #8d6605; --bad: #d91515; --line: #d1d5db; }
-@media (prefers-color-scheme: dark) { :root { --bg: #0f1419; --card: #1a2029; --text: #e9ebed;
-  --muted: #9ba7b6; --accent: #539fe5; --ok: #29ad32; --warn: #e0ca57; --bad: #ff5d64; --line: #414d5c; } }
+:root {
+  color-scheme: light dark;
+  --bg: #edf1f7; --surface: #ffffff; --panel: #f2f5fb; --tile: #ffffff;
+  --text: #18223b; --muted: #52617a; --line: #d9e1ef; --field-line: #8291aa;
+  --accent: #344bdf; --accent-hover: #293bbc; --on-accent: #ffffff;
+  --ok: #0c684f; --ok-bg: #d5f3e8; --warn: #86500b; --warn-bg: #ffedcb;
+  --bad: #a7234b; --bad-bg: #fce3ec;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111725; --surface: #1c2437; --panel: #172031; --tile: #202a40;
+    --text: #f3f5ff; --muted: #b5c2dc; --line: #37435b; --field-line: #8492af;
+    --accent: #a9b4ff; --accent-hover: #c3caff; --on-accent: #151d43;
+    --ok: #94f1d1; --ok-bg: #183d37; --warn: #ffd58f; --warn-bg: #442f1e;
+    --bad: #ffb6cb; --bad-bg: #482337;
+  }
+}
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text);
-  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-main { max-width: 440px; margin: 48px auto; padding: 0 16px; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 24px; }
-h1 { font-size: 22px; margin: 0 0 4px; }
-p { margin: 0 0 16px; color: var(--muted); }
-label { display: block; font-weight: 600; margin-bottom: 6px; }
-input[type=password] { width: 100%; padding: 10px 12px; font: inherit; color: inherit;
-  background: transparent; border: 1px solid var(--line); border-radius: 8px; }
-.row { display: flex; gap: 8px; margin-top: 12px; }
-button { flex: 1; padding: 10px; font: inherit; font-weight: 600; border-radius: 8px; cursor: pointer;
-  border: 1px solid var(--accent); background: var(--accent); color: #fff; }
-button.secondary { background: transparent; color: var(--accent); }
-button:disabled { opacity: .6; cursor: wait; }
-.remember { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-weight: 400;
-  color: var(--muted); }
-#out { margin-top: 20px; display: none; }
-.state { font-size: 20px; font-weight: 700; }
-.running { color: var(--ok); } .pending, .stopping { color: var(--warn); }
-.stopped, .error { color: var(--bad); }
-ol { margin: 8px 0 0; padding-left: 20px; color: var(--muted); font-size: 14px; }
-code { display: block; margin-top: 8px; padding: 10px; border-radius: 8px; border: 1px solid var(--line);
-  overflow-wrap: anywhere; font-size: 14px; }
+[hidden] { display: none !important; }
+body { margin: 0; color: var(--text); background: var(--bg);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { width: min(100% - 32px, 896px); margin: clamp(24px, 8vh, 92px) auto; }
+.shell { overflow: hidden; border: 1px solid var(--line); border-radius: 24px;
+  background: var(--surface); box-shadow: 0 24px 64px #16254920; }
+.hero { position: relative; overflow: hidden; padding: clamp(24px, 5vw, 44px);
+  color: #ffffff; background: linear-gradient(125deg, #171c43, #2d398f 65%, #364eac); }
+.hero::after { content: ""; position: absolute; right: -90px; top: -205px; width: 400px; height: 400px;
+  border: 1px solid #ffffff32; border-radius: 50%; box-shadow: 0 0 0 30px #ffffff0e, 0 0 0 60px #ffffff09;
+  pointer-events: none; }
+h1, h2, p { margin: 0; }
+h1 { position: relative; z-index: 1; font-size: clamp(2.25rem, 6vw, 3.5rem);
+  line-height: 1.08; letter-spacing: -.04em; }
+.hero p { position: relative; z-index: 1; margin-top: 10px; color: #e0e7ff; }
+h2 { font-size: 1.2rem; letter-spacing: -.015em; }
+.workspace { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }
+form, .status-panel { min-width: 0; padding: clamp(22px, 4vw, 34px); }
+.field-label { display: block; font-weight: 650; margin-bottom: 7px; }
+.pin-field { position: relative; }
+#pin { width: 100%; min-height: 50px; padding: 10px 54px 10px 14px; font: inherit; color: inherit;
+  background: var(--surface); border: 1px solid var(--field-line); border-radius: 10px; }
+#pin-toggle { position: absolute; inset-inline-end: 6px; top: 6px; width: 38px; min-height: 38px;
+  padding: 0; color: var(--muted); background: transparent; font-size: 1.25rem; }
+#pin-toggle:hover, #pin-toggle[aria-pressed=true] { background: var(--panel); color: var(--text); }
+.remember { display: flex; align-items: center; gap: 10px; min-height: 44px;
+  margin: 5px 0 12px; color: var(--muted); font-size: .9375rem; cursor: pointer; }
+.remember input { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; }
+button { min-height: 46px; padding: 9px 14px; font: inherit; font-weight: 650; border-radius: 10px;
+  cursor: pointer; border: 1px solid transparent; background: var(--accent); color: var(--on-accent); }
+.actions button { flex: 1 0 auto; white-space: nowrap; }
+button:hover { background: var(--accent-hover); }
+button.secondary { color: var(--text); background: var(--surface); border-color: var(--field-line); }
+button.secondary:hover { background: var(--panel); }
+button:disabled { opacity: .65; cursor: wait; }
+:is(button, input):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.status-panel { background: var(--panel); border-inline-start: 1px solid var(--line); }
+.status-panel h2 { margin-bottom: 14px; }
+.placeholder, .message, .progress { color: var(--muted); }
+.state { display: inline-flex; align-items: center; gap: 8px; padding: 4px 11px; border-radius: 20px;
+  background: var(--tile); color: var(--muted); border: 1px solid var(--line); font-weight: 700; }
+.state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.state.running { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+.state.pending, .state.stopping { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
+.state.error { color: var(--bad); background: var(--bad-bg); border-color: transparent; }
+.message { margin-top: 10px; overflow-wrap: anywhere; }
+.facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 14px 0 0; }
+.facts > div, .connection { padding: 12px; min-width: 0; border: 1px solid var(--line);
+  border-radius: 11px; background: var(--tile); }
+dt, .connection-label { font-size: .8125rem; font-weight: 650; color: var(--muted); }
+dd { margin: 3px 0 0; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.connection { margin-top: 12px; }
+.connection-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.connection button { min-height: 32px; padding: 3px 8px; font-size: .8125rem; white-space: nowrap; }
+.status-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+button.stop { min-height: 36px; padding: 4px 10px; font-size: .875rem; color: var(--bad);
+  background: var(--tile); border-color: currentColor; }
+button.stop:hover { background: var(--bad-bg); }
+code { display: block; margin-top: 6px; overflow-wrap: anywhere; font-size: .875rem; }
+.progress { margin-top: 12px; font-size: .875rem; }
+summary { cursor: pointer; }
+ol { margin: 6px 0 0; padding-left: 23px; }
+@media (max-width: 640px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .status-panel { border-inline-start: 0; border-top: 1px solid var(--line); }
+}
+@media (max-width: 360px) {
+  .facts { grid-template-columns: minmax(0, 1fr); }
+}
 </style>
 </head>
 <body>
 <main>
-<div class="card">
+<div class="shell">
+<header class="hero">
 <h1>Wake EC2</h1>
-<p>Start your workspace from any browser. It stops again by itself when idle.</p>
+<p>Start your instance or check whether it’s running.</p>
+</header>
+<div class="workspace">
 <form id="form">
-<label for="pin">PIN</label>
+<label class="field-label" for="pin">Access PIN</label>
+<div class="pin-field">
 <input id="pin" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
-<label class="remember"><input id="remember" type="checkbox"> Remember on this device</label>
-<div class="row">
+<button id="pin-toggle" type="button" aria-label="Show PIN" aria-controls="pin" aria-pressed="false">&#128065;&#65038;</button>
+</div>
+<label class="remember"><input id="remember" type="checkbox"> Remember PIN on this device</label>
+<div class="actions">
 <button id="wake" type="submit">Wake</button>
 <button id="status" type="button" class="secondary">Check status</button>
 </div>
 </form>
-<div id="out" aria-live="polite">
-<div id="state" class="state"></div>
-<div id="detail"></div>
+<section class="status-panel" aria-labelledby="status-heading">
+<h2 id="status-heading">Instance status</h2>
+<p id="placeholder" class="placeholder">Enter your PIN and select Check status to see instance details.</p>
+<div>
+<div class="status-controls">
+<div role="status"><p id="state" class="state" hidden></p></div>
+<button id="stop" type="button" class="stop" hidden>Stop instance</button>
+</div>
+<p id="detail" class="message" aria-live="polite" hidden></p>
+<dl id="facts" class="facts" hidden>
+<div id="uptime-row" hidden><dt>Uptime</dt><dd id="uptime"></dd></div>
+<div id="ip-row" hidden><dt>IP address</dt><dd id="ip"></dd></div>
+</dl>
+<div id="connection" class="connection" hidden>
+<div class="connection-header">
+<p class="connection-label">SSH command</p>
+<button id="copy" type="button" class="secondary" aria-label="Copy SSH command" hidden>Copy</button>
+</div>
+<code id="ssh"></code>
+</div>
+<details id="progress" class="progress" hidden>
+<summary>Wake progress</summary>
 <ol id="log"></ol>
-<code id="ssh" hidden></code>
+</details>
+</div>
+</section>
 </div>
 </div>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
+const states = {
+  pending: "Starting", running: "Running", stopping: "Stopping", stopped: "Stopped",
+  "shutting-down": "Shutting down", terminated: "Terminated", checking: "Checking status",
+  requesting: "Sending wake request", stoppingRequest: "Sending stop request", error: "Request failed",
+};
 let timer = null, began = 0, lastState = "";
 try { const saved = localStorage.getItem("wakePin"); if (saved) { $("pin").value = saved; $("remember").checked = true; } } catch (e) {}
 
@@ -122,38 +216,77 @@ function note(text) {
   $("log").appendChild(item);
 }
 
-function show(data, failed) {
-  $("out").style.display = "block";
+function formatUptime(seconds) {
+  return [[86400, "d"], [3600, "h"], [60, "m"], [1, "s"]].flatMap(([unit, suffix]) => {
+    const part = Math.floor(seconds / unit);
+    seconds %= unit;
+    return part ? [part + suffix] : [];
+  }).join(" ") || "0s";
+}
+
+function show(data, failed = false, waking = false) {
   const state = failed ? "error" : data.state;
-  $("state").textContent = failed ? (data.error || "Request failed") : state;
+  $("placeholder").hidden = true;
+  $("state").hidden = false;
+  $("state").textContent = states[state] || "Unknown state";
   $("state").className = "state " + state;
-  const ip = data.publicIp || data.privateIp;
-  $("detail").textContent = data.message || (ip ? "IP address " + ip : "");
-  if (!failed && state !== lastState) { note(state); lastState = state; }
-  $("ssh").hidden = !(data.ready && data.ssh);
-  if (data.ready && data.ssh) $("ssh").textContent = data.ssh;
+  $("stop").hidden = state !== "running";
+  $("detail").textContent = failed ? (data.error || "Try again.") : (data.message || "");
+  $("detail").hidden = !$("detail").textContent;
+
+  const ip = !failed && (data.publicIp || data.privateIp);
+  const hasUptime = state === "running" && data.uptimeSeconds !== undefined;
+  $("facts").hidden = !ip && !hasUptime;
+  $("ip-row").hidden = !ip;
+  $("ip").textContent = ip || "";
+  $("uptime-row").hidden = !hasUptime;
+  $("uptime").textContent = Number.isInteger(data.uptimeSeconds)
+    ? formatUptime(data.uptimeSeconds) : "Unavailable";
+
+  const ssh = !failed && data.ready && data.ssh;
+  $("connection").hidden = !ssh;
+  $("ssh").textContent = ssh || "";
+  $("copy").textContent = "Copy";
+  if (waking && !failed && state !== lastState) {
+    note(states[state] || "Unknown state");
+    lastState = state;
+    $("progress").hidden = false;
+  }
 }
 
 async function call(action) {
   const pin = $("pin").value.trim();
-  if (!pin) { $("pin").focus(); return null; }
   try {
     if ($("remember").checked) localStorage.setItem("wakePin", pin); else localStorage.removeItem("wakePin");
   } catch (e) {}
   const response = await fetch(location.pathname, {
     method: "POST", headers: { "content-type": "application/json", "accept": "application/json" },
-    body: JSON.stringify({ action, pin, wait: 0 }),
+    body: JSON.stringify({ action, pin, wait: 0, ...(action === "stop" ? { confirm: true } : {}) }),
   });
   let data = {};
   try { data = await response.json(); } catch (e) { data = { error: "Unexpected response" }; }
-  const failed = [400, 403, 429].includes(response.status) || response.status >= 500;
-  show(data, failed);
+  // Wake and stop can return 409 along with an instance state during a transition.
+  const failed = (!response.ok && response.status !== 409) || typeof data.state !== "string";
+  show(data, failed, action === "wake");
   return failed ? null : data;
 }
 
 async function run(action, attempt = 0) {
   clearTimeout(timer);
-  if (attempt === 0) { began = Date.now(); lastState = ""; $("log").textContent = ""; }
+  if (!$("pin").value.trim()) {
+    $("pin").value = "";
+    $("pin").reportValidity();
+    return;
+  }
+  if (attempt === 0) {
+    began = Date.now();
+    lastState = "";
+    $("log").textContent = "";
+    $("progress").hidden = true;
+    $("progress").open = false;
+    const startingState = { status: "checking", wake: "requesting", stop: "stoppingRequest" };
+    show({ state: startingState[action] });
+  }
   $("wake").disabled = $("status").disabled = true;
   try {
     const data = await call(action);
@@ -161,7 +294,7 @@ async function run(action, attempt = 0) {
         && data.state !== "terminated" && data.state !== "shutting-down") {
       timer = setTimeout(() => run("wake", attempt + 1), 5000);
     } else if (data && data.ready && action === "wake") {
-      note("ready");
+      note("Ready");
     }
   } catch (e) {
     show({ error: "Network error. Try again." }, true);
@@ -171,7 +304,31 @@ async function run(action, attempt = 0) {
 }
 
 $("form").addEventListener("submit", (event) => { event.preventDefault(); run("wake"); });
+$("pin-toggle").addEventListener("click", (event) => {
+  const showPin = $("pin").type === "password";
+  $("pin").type = showPin ? "text" : "password";
+  event.currentTarget.setAttribute("aria-pressed", String(showPin));
+});
 $("status").addEventListener("click", () => run("status"));
+$("stop").addEventListener("click", () => {
+  if (window.confirm("Stop this instance now? This will disconnect users and interrupt running work.")) run("stop");
+});
+if (navigator.clipboard) {
+  $("copy").hidden = false;
+  $("copy").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("ssh").textContent);
+      $("copy").textContent = "Copied";
+    } catch (e) {
+      $("copy").textContent = "Copy manually";
+      const range = document.createRange();
+      range.selectNodeContents($("ssh"));
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+  });
+}
 
 // One-tap bookmark: https://.../#YOUR_PIN wakes at once. The part after # is never sent to AWS.
 if (location.hash.length > 1) {
@@ -228,6 +385,9 @@ def as_text(data):
     if "error" in data:
         return f"error: {data['error']}\n"
     lines = [f"state: {data['state']}", f"ready: {'yes' if data.get('ready') else 'no'}"]
+    if "uptimeSeconds" in data:
+        uptime = data["uptimeSeconds"]
+        lines.append(f"uptime_seconds: {uptime if uptime is not None else 'unavailable'}")
     for label, name in (("message", "message"), ("public_ip", "publicIp"),
                         ("private_ip", "privateIp"), ("ssh", "ssh")):
         if data.get(name):
@@ -257,9 +417,8 @@ def page():
         **HEADERS, "content-type": "text/html; charset=utf-8", "content-security-policy": csp}}
 
 
-def help_text(headers):
-    url = f"https://{headers.get('host', 'YOUR-WAKE-URL')}/"
-    return {"statusCode": 200, "body": HELP.format(url=url),
+def help_text():
+    return {"statusCode": 200, "body": HELP,
             "headers": {**HEADERS, "content-type": "text/plain; charset=utf-8"}}
 
 
@@ -270,7 +429,7 @@ def pin_matches(pin):
     return hmac.compare_digest(str(pin).encode("utf-8"), expected.encode("utf-8"))
 
 
-# Lockout: a few wrong PINs lock the page, so a short PIN cannot be guessed ------
+# Lockout: limit repeated PIN guesses ---------------------------------------
 
 LOCK_KEY = {"id": {"S": "wake"}}
 
@@ -365,6 +524,38 @@ def describe(instance_id):
     return ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][0]["Instances"][0]
 
 
+def guest_uptime(instance_id):
+    """Read elapsed whole seconds since boot from this guest via the stack's fixed SSM document."""
+    document = os.environ.get("UPTIME_DOCUMENT")
+    if not document:
+        return None
+    deadline = time.monotonic() + UPTIME_WAIT_SECONDS
+    try:
+        response = ssm.send_command(InstanceIds=[instance_id], DocumentName=document, TimeoutSeconds=30)
+        command_id = response["Command"]["CommandId"]
+        while time.monotonic() < deadline:
+            try:
+                result = ssm.get_command_invocation(CommandId=command_id, InstanceId=instance_id)
+            except ClientError as error:
+                if error.response["Error"]["Code"] != "InvocationDoesNotExist":
+                    raise
+            else:
+                status = result["Status"]
+                if status == "Success":
+                    seconds = int(float(result["StandardOutputContent"].split()[0]))
+                    return seconds if seconds >= 0 else None
+                if status not in {"Pending", "InProgress", "Delayed"}:
+                    print(f"Uptime command ended with status {status}")
+                    return None
+            time.sleep(0.5)
+    except (BotoCoreError, ClientError, KeyError, IndexError, ValueError, OverflowError) as error:
+        reason = error.response["Error"]["Code"] if isinstance(error, ClientError) else type(error).__name__
+        print(f"Uptime unavailable ({reason})")
+        return None
+    print("Uptime command did not respond in time")
+    return None
+
+
 def summary(instance, state):
     public, private = instance.get("PublicIpAddress"), instance.get("PrivateIpAddress")
     address = public or private
@@ -415,11 +606,36 @@ def wake(instance_id, budget):
     return {**data, "progress": progress}
 
 
+def stop(instance_id, text):
+    state = describe(instance_id)["State"]["Name"]
+    if state == "running":
+        try:
+            result = ec2.stop_instances(InstanceIds=[instance_id])
+            state = result["StoppingInstances"][0]["CurrentState"]["Name"]
+        except ClientError as error:
+            code = error.response["Error"]["Code"]
+            if code == "IncorrectInstanceState":
+                state = describe(instance_id)["State"]["Name"]
+            else:
+                print(f"Stop request failed ({code})")
+                return reply(502, {"error": "AWS rejected the stop request. Check the instance in the EC2 console."}, text)
+    if state == "stopping":
+        status, message = 202, "The instance is stopping. Check status to see when it has stopped."
+    elif state == "stopped":
+        status, message = 200, "The instance is stopped."
+    else:
+        status, message = 409, "The instance can only be stopped while it is running. Check status and try again."
+    return reply(status, {"state": state, "ready": False, "message": message}, text)
+
+
 def lambda_handler(event, context):
     method = event.get("requestContext", {}).get("http", {}).get("method")
     headers = lowered(event.get("headers"))
     if method == "GET":
-        return page() if "text/html" in headers.get("accept", "") else help_text(headers)
+        accept = headers.get("accept", "")
+        if "text/html" in accept:
+            return page()
+        return reply(200, API) if "application/json" in accept else help_text()
     if method != "POST":
         return reply(405, {"error": "Use GET for the page or POST for the API"})
     try:
@@ -461,17 +677,23 @@ def lambda_handler(event, context):
         except Exception as error:
             print(f"Could not reset the wrong PIN count: {error}")
     action = str(fields.get("action", "status")).lower()
-    if action not in {"status", "wake"}:
-        return reply(400, {"error": "action must be status or wake"}, text)
+    if action not in {"status", "wake", "stop"}:
+        return reply(400, {"error": "action must be status, wake or stop"}, text)
+    instance_id = os.environ["INSTANCE_ID"]
+    if action == "stop":
+        if fields.get("confirm") is not True:
+            return reply(400, {"error": "Confirm the stop with a JSON field named confirm set to true."}, text)
+        return stop(instance_id, text)
     try:
         budget = wait_seconds(fields, text, action, context)
     except (ValueError, OverflowError):
         return reply(400, {"error": "wait must be a number of seconds"}, text)
 
-    instance_id = os.environ["INSTANCE_ID"]
     if action == "status":
         instance = describe(instance_id)
         data = summary(instance, instance["State"]["Name"])
+        if data["state"] == "running":
+            data["uptimeSeconds"] = guest_uptime(instance_id)
         print(f"status: {data['state']}")
         return reply(200, data, text)
 

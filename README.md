@@ -9,7 +9,7 @@ Your EC2 instance (a computer you rent from AWS) turns itself off when you stop 
 > [!TIP]
 > **In short**
 > - **Stops by itself.** After 45 quiet minutes, with one warning email at 30 and one "stopped" email that includes your wake link. (An instance nobody uses stops about 50 minutes after it starts, because the first check runs 5 minutes after boot.)
-> - **Wakes from anywhere.** A private web page, a one-line terminal command, or a daily schedule.
+> - **Wakes from anywhere.** A PIN-protected page, a terminal command, or an optional schedule.
 > - **Saves money.** About two-thirds less than leaving it on all the time, for a typical weekday routine.
 
 ---
@@ -30,8 +30,8 @@ Your EC2 instance (a computer you rent from AWS) turns itself off when you stop 
 | | Feature | What it means for you |
 |---|---|---|
 | 💤 | **Stops by itself** | A tiny timer inside the instance checks every minute and stops it after 45 idle minutes. It's lightweight enough for the smallest instance and stays out of the way of heavy workloads. No other machine is involved. |
-| 🌐 | **Wake page** | A private link to open on any browser or phone. Type your PIN (tick **Remember on this device** to type it only once. The browser then keeps the PIN, and the one-tap link below does the same), tap **Wake**, and it shows when the instance is ready and the command to connect. Or bookmark `link#PIN` to wake with **one tap**. |
-| ⌨️ | **Wake from a terminal or code** | One command wakes the instance, waits until it's ready, and prints the progress. Scripts and AI agents can use it too. |
+| 🌐 | **Wake page** | Enter your PIN to wake the instance or check its state, uptime and IP address. Copy the SSH command, or choose **Stop instance** and confirm to stop it. The eye button shows or hides the PIN. |
+| ⌨️ | **Terminal and JSON API** | Use a terminal to wake and wait, or call the PIN-protected JSON API from scripts and AI agents for status, wake and stop. See the [Runbook](RUNBOOK.md#-wake-from-a-terminal-or-code). |
 | ⏰ | **Work-hours start** (optional) | It starts on a timetable you choose, for example 9:00 on weekdays. |
 | 🛡️ | **Protects your work** | Open connections (SSH, VS Code, Cursor and others) keep it awake. You can also keep it awake for long builds, AI agents and training runs that carry on after you disconnect, with one option (`--watch`) or your own check. |
 | 🧯 | **Safe by design** | Random internet traffic can't keep it awake, a broken email can't stop it from stopping, and an optional backup alarm can tell you if the timer ever stops working. |
@@ -43,9 +43,9 @@ This is what the terminal wake looks like:
 $ curl -d pin=<PIN> -d action=wake <WAKE_URL>
 state: running
 ready: yes
-public_ip: 3.25.10.20
-private_ip: 172.31.5.9
-ssh: ssh ubuntu@3.25.10.20
+public_ip: 203.0.113.24
+private_ip: <PRIVATE_IP>
+ssh: ssh ubuntu@203.0.113.24
 progress:
     0s  stopped
     2s  start requested, now pending
@@ -62,7 +62,7 @@ Never more than these, so your inbox stays quiet:
 | Email | When | How often |
 |---|---|---|
 | **"… will stop in 15 minutes"** | After 30 minutes with no activity | **At most once per hour**, even if you come and go |
-| **"… has stopped"** | Right after it stops, with your **wake page link** and a ready-to-copy wake command | **Once per stop** |
+| **"… has stopped"** | After the idle timer requests a stop, with your **wake page link** and a ready-to-copy wake command | **Once per idle stop** |
 | **"Idle stop is set up"** | When you first install, or change the email topic | Once |
 | **"… idle stop is still working"** | The first time the instance is running in a new month. It's a short "still alive" note, so silence never hides a broken timer. Turn it off with `--monthly-email off`. | **Once a month**, and only if you set up emails |
 | **AWS "ALARM"** (optional backup alarm, **off by default**) | Only if you turn it on: after hours of quiet running, for example an editor left open or a broken timer. | Once per incident |
@@ -102,7 +102,7 @@ Follow AGENT_SETUP.md at https://github.com/manojvermamv/ec2-idle-stop-wake up t
 ```
 
 > [!NOTE]
-> You choose your **PIN**, the short password for your wake page, and type it into the stack form yourself. The assistant never needs to see or repeat it.
+> You choose your **PIN**, the password for your wake page, and type it into the stack form yourself. The assistant never needs to see or repeat it.
 
 ---
 
@@ -110,15 +110,16 @@ Follow AGENT_SETUP.md at https://github.com/manojvermamv/ec2-idle-stop-wake up t
 
 ```mermaid
 flowchart LR
-    You["🧑 You, on any device"] -->|"tap Wake"| Page["🌐 Wake page<br/>(runs in AWS)"]
+    You["🧑 You, on any device"] -->|"enter PIN"| Page["🌐 Wake page and API<br/>(runs in AWS)"]
     Clock["⏰ Work-hours schedule<br/>(runs in AWS)"] -->|"start"| EC2
-    Page -->|"start"| EC2["🖥️ Your EC2 instance"]
+    Page -->|"check, start or stop"| EC2["🖥️ Your EC2 instance"]
     EC2 -->|"idle 30 min: email"| You
     EC2 -->|"idle 45 min: stops itself"| EC2
 ```
 
 - ☁️ **Waking** happens in AWS, so it works even when your computer is off.
-- 💤 **Stopping** happens inside the instance itself.
+- 💤 **Automatic stopping** runs inside the instance. The page and API also support a confirmed manual stop.
+- ⏱️ **Uptime** comes from the Linux guest when it is online in AWS Systems Manager.
 - 📖 **Details:** the full picture, with the reasons behind each choice, is in **[WORKFLOW.md](WORKFLOW.md)**.
 
 ---
@@ -182,10 +183,10 @@ Want a safety net? You can get an email if your AWS bill goes over a number you 
 
 ## 🔐 Is it safe?
 
-- 🔑 **The wake page needs your PIN.** You choose a short one (for example 1234). Even someone with both the link and the PIN can only *start* the instance. They can't log in, read files or stop it, and it turns itself off again when idle.
-- 🔒 **Wrong guesses lock the page.** 5 wrong PINs lock it for 15 minutes. That's about 480 guesses a day at most, which makes a PIN of 4 digits slow to guess (about 10 days of non-stop guessing on average) but not impossible, so a longer mix such as `blue7tiger` is safer. Anyone who has the link can also keep the page locked. A tiny database table counts the tries (normal use costs well under a cent a month). If it can't, the page stays closed rather than open. The lock is shared by everyone, including you, so someone guessing wrong can lock you out for 15 minutes. You can still start the instance from the EC2 console. **Locked out or forgot your PIN?** As the account owner you can clear the lock with one command from the stack's outputs, or set a new PIN in a minute. See [locked out or forgot the PIN](RUNBOOK.md#-locked-out-or-forgot-the-pin).
-- 🤫 **Your PIN is hidden in the stack form and the stack's details.** It's kept in the wake page's own settings (a Lambda setting), which only people with access to your AWS account can read. They can already start and stop the instance anyway.
-- 🧩 **Each part has the smallest possible permission.** The wake page can only start this one instance, and the instance can only stop itself.
+- 🔑 **Use a long, random PIN.** A valid PIN lets someone start or stop the instance and view its state and connection details, including IP addresses. SSH and Session Manager require their own credentials.
+- 🔒 **Wrong guesses lock the page.** Five wrong PINs lock it for 15 minutes, including for you. The page denies requests when it cannot check the lock. You can still start the instance from the EC2 console or clear the lock from your AWS account. See [locked out or forgot your PIN](RUNBOOK.md#-locked-out-or-forgot-the-pin).
+- 🤫 **CloudFormation masks the PIN in stack parameters.** The function reads it from a Lambda environment variable. Restrict who can read the function configuration. A saved browser PIN or a one-tap bookmark contains the PIN, so use those options only on a device you control.
+- 🧩 **AWS permissions are scoped by action.** The wake Lambda can start or stop the configured instance and request its uptime using a fixed Systems Manager document. The idle timer can stop its own instance.
 - 🤖 **AI agents need your yes for every change.** Reading the docs gives them no permission. See the [agent rules](AGENT_SETUP.md#-step-0-rules-for-the-agent).
 - 🚪 **Tip:** limit who can reach your instance's SSH port to your own IP address. The discovery check warns you if it's open to everyone.
 
@@ -224,7 +225,7 @@ The CI containers have no systemd, so they prove the installer finds Python and 
 | **Elastic IP** | A fixed internet address. Optional. |
 | **CloudShell** | A terminal inside the AWS console that's already signed in. |
 | **CloudFormation stack** | A bundle of AWS pieces created and removed together from one file (`src/ec2-idle-stack.yaml`). |
-| **PIN** | The short password for your wake page. 5 wrong tries lock it for 15 minutes. |
+| **PIN** | The password for your wake page and API. 5 wrong tries lock it for 15 minutes. |
 | **SSH** | The usual way to connect to a Linux machine. VS Code and Cursor use it too. |
 | **Region** | The AWS location where your instance lives, for example Sydney. |
 
@@ -238,7 +239,7 @@ The CI containers have no systemd, so they prove the installer finds Python and 
 |---|---|---|
 | 🧭 | [SETUP.md](SETUP.md) | You set it up yourself, once. |
 | 🤖 | [AGENT_SETUP.md](AGENT_SETUP.md) | An AI assistant sets it up for you. |
-| 📖 | [RUNBOOK.md](RUNBOOK.md) | Everyday use, waking from a terminal, fixing problems, removing it. |
+| 📖 | [RUNBOOK.md](RUNBOOK.md) | Browser controls, terminal commands, JSON requests, troubleshooting and removal. |
 | 🧪 | [TESTING.md](TESTING.md) | You want proof that it works. |
 | 🧠 | [WORKFLOW.md](WORKFLOW.md) | You're curious how and why it works. |
 
@@ -252,7 +253,7 @@ The CI containers have no systemd, so they prove the installer finds Python and 
 | [install_guest.sh](src/install_guest.sh) | 🖥️ Your EC2 instance | One-time install, or uninstall, of the idle timer. Installs missing prerequisites. |
 | [temp_ssh.sh](src/temp_ssh.sh) | 💻 Your own computer | Opens, and closes, a temporary SSH rule for your IP only, when you need a shell |
 | [ec2_idle.py](src/ec2_idle.py), [ec2-idle.service](src/ec2-idle.service), [ec2-idle.timer](src/ec2-idle.timer), [ec2-idle.conf](src/ec2-idle.conf) | 🖥️ Your EC2 instance | Idle timer program and settings |
-| [wake_ec2.py](src/wake_ec2.py) | ☁️ AWS Lambda | Wake page program (built into the stack file) |
+| [wake_ec2.py](src/wake_ec2.py) | ☁️ AWS Lambda | Wake page and JSON API (built into the stack file) |
 | [ec2_up.py](src/ec2_up.py) | 💻 Your computer, optional | Your normal `ssh` waits while a stopped instance wakes, then connects |
 | [test_workflow.py](src/test_workflow.py), [check_docs.py](src/check_docs.py), [sync_template.py](src/sync_template.py) | 🧪 Anywhere | Tests, a check that the docs match the code, and maintenance |
 

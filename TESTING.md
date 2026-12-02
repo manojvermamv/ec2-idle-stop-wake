@@ -45,9 +45,9 @@ python -B -m unittest discover -s src -v
 | `SigningTests` | AWS request signing, against AWS's published example (and against the official AWS library, botocore, when it's installed) |
 | `CheckTests` | `--check` passes and fails correctly |
 | `WakeClientTests` | The optional SSH helper: fast path, wake and wait, fall back to the wake page, `--no-wake`, timeouts, wrong PIN or lock, command line, data relay |
-| `LambdaTests` | Wake page vs instructions, text vs JSON, waiting and progress, PIN checks, the 5-tries lockout (lock, unlock, reset, expiry, fail closed) |
-| `TemplateTests` | The stack file contains the current wake page code, its form has exactly the 11 expected settings, the PIN length stays 4 to 64, the lock stays 5 tries for 15 minutes, and the lockout recovery outputs exist without any real values |
-| `SpendAlertDocsTests` | The spend alert is documentation only: no budget resource in the stack, placeholders instead of real account numbers or emails, and the section is linked from the other guides |
+| `LambdaTests` | Browser and JSON discovery routes, PIN lockout, status and Linux uptime, wake and progress, confirmed manual stops, and AWS error handling |
+| `TemplateTests` | The stack embeds the current Lambda code, fits the inline template limit, keeps the expected settings, and uses placeholders in lockout recovery examples |
+| `SpendAlertDocsTests` | The spend alert stays in the docs, which use placeholders and reserved example IP addresses |
 | `DocsTests` | The docs still match the code: options, settings, outputs, links. The same as `python src/check_docs.py` |
 
 </details>
@@ -118,12 +118,15 @@ sudo systemctl daemon-reload
 </details>
 
 **Optional extra checks**
-- [ ] **Schedule:** set the start time a few minutes ahead while the instance is stopped. It should start on time.
+- [ ] **Schedule:** set the start time a few minutes ahead in the intended time zone. Start from **Stopped** and watch for the scheduled start without using the wake page.
+- [ ] **Readiness:** after wake, check EC2 state and IP, then verify an SSH or Session Manager connection from the network you use. Check any required application separately.
 - [ ] **Long-job check:** start your real job, disconnect, and wait past the stop time. The instance should keep running, and the log should say `Busy (workload)` for your own check, or `Busy (watched job: ...)` for the ready-made one (`--watch`).
 - [ ] **Ready-made check:** run the installer with `--watch builds`, start a real build in the background (or a large `pip install`), and run the `--check` command from the [Runbook](RUNBOOK.md#-fix-a-problem). It should list the job under "running now". When you're done, run the installer with `--watch off` if you don't want the check.
 - [ ] **Monthly note:** on the instance, run `sudo sh -c 'echo "{\"month\": \"2020-01\"}" > /var/lib/ec2-idle/health.json'` (any past month works). Within a minute you should get the "idle stop is still working" email, and `cat /var/lib/ec2-idle/health.json` shows the current month. It doesn't send a second one that month.
 - [ ] **Lockout drill:** type a wrong PIN 5 times on the wake page. It should say "Too many wrong PIN tries". Run **ClearLockCommand** from the stack's outputs, then use the right PIN. It should work straight away. (Never use your real PIN in a chat while you do this.)
-- [ ] **Phone:** wake from your phone. The page should show `stopped → pending → running → ready`.
+- [ ] **Phone:** wake from your phone. Check the PIN eye toggle and **Copy** for the SSH command. The page should show wake progress as EC2 starts.
+- [ ] **Uptime and JSON:** while the guest is online in Systems Manager, compare **Uptime** and the JSON `uptimeSeconds` with `/proc/uptime`. Request JSON discovery and confirm it contains action names and no instance values.
+- [ ] **Manual stop:** while running, open **Stop instance** and cancel. EC2 should stay running. To test a real shutdown, use a test instance or an approved maintenance window, confirm the stop, then check for **Stopped**.
 
 ---
 
@@ -143,7 +146,7 @@ CI can't start systemd inside a container, so it can't enable the timer or stop 
 
 | You changed | Then run |
 |---|---|
-| `src/wake_ec2.py` | `python src/sync_template.py`, then levels 1 and 2, then update the stack |
+| `src/wake_ec2.py` | `python src/sync_template.py`, then levels 1 and 2. Update the stack, then check the affected browser or JSON action on **WakePageUrl**. |
 | `src/ec2_idle.py` or the timer files | Level 1, then the installer again (level 4). Push, and check that CI is green on every distro. |
 | `src/install_guest.sh` | Level 1, then CI's distro jobs, then the installer on a real instance |
 | Any `.md` file | `python src/check_docs.py` |
@@ -154,7 +157,7 @@ CI can't start systemd inside a container, so it can't enable the timer or stop 
 
 | Check | Result |
 |---|---|
-| 105 unit tests on Windows, Python 3.13 (the botocore comparison is skipped when botocore isn't installed) | ✅ Passed |
+| Earlier suite of 105 unit tests on Windows, Python 3.13 (the botocore comparison is skipped when botocore isn't installed) | ✅ Passed |
 | Request signing matches AWS's published example and botocore | ✅ Passed |
 | Template check (`cfn-lint`) | ✅ Clean |
 | `discover.sh` against simulated AWS answers (your setup, and a worst case with every blocker) | ✅ Passed |
@@ -164,7 +167,11 @@ CI can't start systemd inside a container, so it can't enable the timer or stop 
 | Installer on the real Ubuntu 24.04 instance with `--warn 2 --stop 4`, then a real warning email, stop and wake | ✅ Passed |
 | `temp_ssh.sh` after the review fixes (refused revoke, unreadable list, closing only one port) against a simulated AWS CLI | ✅ Passed |
 | `discover.sh` with every read denied: reports "UNKNOWN" and "COULD NOT CHECK" instead of "fine" | ✅ Passed (simulated AWS CLI) |
-| `EnableSessionManager=yes` on a live account | ⏳ Not run yet |
+| `EnableSessionManager=yes` on a live account | ✅ The guest came online in Systems Manager and returned live uptime. Interactive shell was outside this check. |
+| Current suite on Linux, Python 3.12 | ✅ 117 unit tests passed |
+| Redesigned wake page and PIN eye toggle | ✅ Checked in Chromium at phone and desktop widths. Deployed controls verified on the live page. |
+| Manual stop and scoped permission | ✅ Confirmed stop passed with a simulated EC2 response. Live IAM simulation allowed only the configured instance, and cancelling kept it running. |
+| JSON discovery, authenticated status and stop confirmation | ✅ Live discovery listed all three actions, uptime matched Linux, and an unconfirmed stop returned `400`. |
 | `ec2_up.py` end to end against a fake wake page and fake SSH server: wake, wait and connect; fast path with no wake page call; wrong PIN message | ✅ Passed |
 | Services allowed on the AWS Free plan | ✅ Confirmed from AWS docs |
 | Live run on a real account (Ubuntu 24.04, m7i-flex.large, Sydney), deployed by a fresh AI agent from this repository through an AWS MCP server | ✅ Passed |

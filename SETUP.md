@@ -4,7 +4,7 @@
 
 > [!TIP]
 > **In short**
-> - **What you'll do:** choose a short PIN, create the AWS pieces from one file, then install a small timer on your instance.
+> - **What you'll do:** choose a random PIN, create the AWS pieces from one file, then install a small timer on your instance.
 > - **Time:** about 15 minutes, once.
 > - **You need:** the AWS console and your usual way of connecting to the instance. Nothing gets installed on your computer.
 >
@@ -86,7 +86,7 @@ It checks the 5 things that can block setup: an EBS root disk (with no stop prot
 | Daily start time | Optional, for example `cron(0 9 ? * MON-FRI *)\|Asia/Kolkata` for 9:00 on weekdays in India. The `\|` and time zone are optional (UTC without them). | `<SCHEDULE_OR_EMPTY>` |
 | Idle times | Optional. Minutes without activity before the warning email, and before the stop. The defaults are 30 and 45. | `<WARN>` `<STOP>` |
 | Long jobs | Work that must keep running after you disconnect, such as AI agents, builds or training. The installer's `--watch` option covers the common ones. | `<JOBS_OR_NONE>` |
-| Browser shell | Optional. Choose **yes** if you can't SSH in from your computer. It gives you a shell in the browser (Session Manager) with no port or key to open. | yes / no |
+| Browser shell and uptime | Optional. For a stack-created role, choose **yes** to support Session Manager and let the wake page read Linux uptime once the SSM agent is online. | yes / no |
 
 > [!NOTE]
 > Everything used here works on the **AWS Free plan**. Create everything in your project's Region.
@@ -95,18 +95,17 @@ It checks the 5 things that can block setup: an EBS root disk (with no stop prot
 
 ## Step 1: Choose your PIN
 
-Your PIN is the password for your wake page. Pick **4 to 64 letters and numbers**, for example `1234`. You'll type it into the stack form in Step 2, so there's nothing to generate.
+Your PIN is the password for the wake page. Generate a random PIN of **at least 16 letters and numbers** in your password manager. The stack accepts 4 to 64 characters. Enter the PIN in the stack form in Step 2.
 
-- **A short PIN is fine for most people.** After 5 wrong tries the page locks for 15 minutes, which allows about 480 guesses a day. A 4-digit PIN would take about 10 days of non-stop guessing on average, and the PIN can only *start* the instance.
-- **Longer is stronger.** A mix such as `blue7tiger` is easy to remember and far harder to guess. Anyone with the link can also keep the page locked for 15 minutes by guessing wrong. You can still start the instance from the EC2 console.
-- **Save it in your password manager,** and keep it out of Git. Never paste it into a chat or an AI assistant.
-- **Forgot it later?** Only people with access to your AWS account can read it back, but you can set a new one in a minute. See [locked out or forgot the PIN](RUNBOOK.md#-locked-out-or-forgot-the-pin).
+- **The PIN controls wake, stop, and status access.** Anyone with it can start or stop the instance and view connection details. Five wrong tries lock the page for 15 minutes. The EC2 console remains available through your AWS account.
+- **Save the PIN in your password manager** and keep it out of Git, screenshots, and chats.
+- **Forgot it later?** Set a new PIN in CloudFormation. See [locked out or forgot your PIN](RUNBOOK.md#-locked-out-or-forgot-the-pin).
 
 ---
 
 ## Step 2: Create the AWS pieces
 
-This creates everything in one go from the file `src/ec2-idle-stack.yaml`: the wake page, permissions, email and optional schedule. AWS calls this bundle a **stack**.
+The file `src/ec2-idle-stack.yaml` creates the wake page and API, their permissions, a Systems Manager document for reading uptime, and the optional email and schedule. AWS calls this bundle a **stack**.
 
 **▶ Run in:** AWS console · ✏️ **Changes AWS**
 
@@ -115,7 +114,9 @@ This creates everything in one go from the file `src/ec2-idle-stack.yaml`: the w
 3. Name the stack `ec2-idle`.
 4. Fill in your values from Step 0. The form has two groups: **Basic** (instance, PIN and email) and **Advanced** (everything optional). Only **InstanceId** and **WakePin** (your PIN) are required.
 5. Tick the box that acknowledges IAM resources, then choose **Submit**.
-6. Wait for the status **CREATE_COMPLETE**, which takes about 2 minutes.
+6. Wait for **CREATE_COMPLETE**, which usually takes about 2 minutes.
+
+**Updating an existing stack?** Choose **Update**, upload the new template, and keep the previous parameter values unless you intend to change them. Review the changes before applying them. Wait for **UPDATE_COMPLETE**, then check **WakePageUrl** in Outputs.
 
 <details>
 <summary>Prefer one command? (CloudShell)</summary>
@@ -142,15 +143,15 @@ aws cloudformation describe-stacks --stack-name ec2-idle --query 'Stacks[0].Outp
 | Setting | Default | Meaning |
 |---|---|---|
 | `InstanceId` | required | Your instance. |
-| `WakePin` | required | Your PIN from Step 1 (4 to 64 letters and numbers). It's hidden in the stack form and details. |
+| `WakePin` | required | Your PIN from Step 1 (4 to 64 letters and numbers). CloudFormation masks it in stack details. |
 | `InstanceRoleName` | empty | Your existing role name. If empty, a new role is created. |
 | `SshUser` | `ubuntu` | Login name shown in the connect command. |
 | `EbsKmsKeyArn` | empty | Only needed if your disk uses your own encryption key. |
-| `NotificationEmail` | empty | Where the warning and stopped emails go. |
+| `NotificationEmail` | empty | Where idle warning and stopped emails go. CloudFormation masks it in stack details. |
 | `WorkHoursStart` | empty | Optional daily start: a cron expression, then optionally `\|` and a time zone, for example `cron(0 9 ? * MON-FRI *)\|Asia/Kolkata`. Without a time zone it runs in UTC, and it follows daylight saving when you give a zone. [Cron format](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html#cron-based) |
 | `WarnMinutes` | `30` | Idle minutes before the warning email. It goes into the install command in **GuestInstallCommand**. |
 | `StopMinutes` | `45` | Idle minutes before the instance stops. It must be more than `WarnMinutes`. |
-| `EnableSessionManager` | `no` | `yes` gives you a shell in the browser (Session Manager) with no SSH port or key. It adds the AmazonSSMManagedInstanceCore policy to the role this stack creates, so leave `InstanceRoleName` empty. With your own role, attach that policy yourself. |
+| `EnableSessionManager` | `no` | `yes` adds `AmazonSSMManagedInstanceCore` to the stack-created role for Session Manager and Linux uptime. Leave `InstanceRoleName` empty. With your own role, attach that policy yourself and leave this setting at `no`. |
 | `BackupAlarmHours` | `0` (off) | Optional safety net. Set it to `4` to get an email if the instance runs 4 hours under 3% CPU without stopping, which could mean the idle timer broke. It needs `NotificationEmail`. A long quiet session, such as an open editor, can also trigger it. |
 
 </details>
@@ -159,7 +160,7 @@ aws cloudformation describe-stacks --stack-name ec2-idle --query 'Stacks[0].Outp
 
 | Output | What it's for |
 |---|---|
-| **WakePageUrl** | Your wake page. Bookmark it on your computer and phone. |
+| **WakePageUrl** | The browser page and JSON API share this address. Bookmark it on your computer and phone. |
 | **OneTapBookmark** | The same link ending in `#YOUR_PIN`. Replace `YOUR_PIN` with your PIN and bookmark that for **one-tap waking**. The part after `#` is never sent to AWS. |
 | **TerminalWakeCommand** | The one-line wake for any terminal. |
 | **AlertTopicArn** | Only if you entered an email. It's already inside **GuestInstallCommand**. |
@@ -209,11 +210,11 @@ aws ec2 describe-addresses --allocation-ids "$alloc" --query 'Addresses[0].Publi
 
 **The installer looks after its own prerequisites.** It needs Python 3.6 or newer and systemd. If Python is missing it installs it for you (with apt, dnf, yum, zypper, pacman or apk) and carries on. On Debian and Ubuntu it also adds `libpam-systemd`, so SSH logins are seen. Add `--no-deps` to stop it installing anything.
 
-**First, open a terminal on the instance.** Use whichever of these works for you. The first one is the best choice when you have no way in yet:
+**First, open a terminal on the instance.** Use whichever of these works for you. Session Manager also lets the wake page read Linux uptime once the agent is online:
 
 | Way | Needs | Good when |
 |---|---|---|
-| **Session Manager** (EC2 console → instance → **Connect** → **Session Manager** tab) | **EnableSessionManager = yes** in Step 2 and the role attached in Step 3. The instance needs the AWS SSM agent (Ubuntu and Amazon Linux AMIs include it) and a route to the internet. Allow a few minutes after attaching the role. | **Recommended** when you can't SSH in: no port, no key, nothing to remove afterwards (not yet tested on a live account, see [TESTING](TESTING.md)). |
+| **Session Manager** (EC2 console → instance → **Connect** → **Session Manager** tab) | **EnableSessionManager = yes** in Step 2 and the role attached in Step 3. The instance needs the AWS SSM agent (Ubuntu and Amazon Linux AMIs include it) and a route to the internet. Allow a few minutes after attaching the role. | **Recommended** when you can't SSH in. It needs no inbound SSH port or key. |
 | **SSH** from your computer | An inbound port 22 rule for your IP, and your key file | You already connect this way. |
 | **EC2 Instance Connect** (EC2 console → instance → **Connect**) | An inbound port 22 rule for the AWS prefix list `com.amazonaws.<REGION>.ec2-instance-connect` | You'd rather use the browser than your own key. |
 | **EC2 Instance Connect Endpoint** | An endpoint in the instance's VPC. It has no endpoint fee and needs no public SSH. | You keep SSH closed. |
@@ -368,8 +369,9 @@ Because the timer runs as root, the installer only accepts a `--probe` or `--pyt
 
 | Way | Setup | Every day |
 |---|---|---|
-| 🌐 **Wake page** | Bookmark **WakePageUrl**. | Tap **Wake**, then copy the connect command it shows. If SSH from outside is blocked, connect with the console's **Connect** button instead. |
+| 🌐 **Wake page** | Bookmark **WakePageUrl**. | Enter the PIN, then choose **Wake** or **Check status**. Use **Copy** for the SSH command. When running, **Stop instance** asks for confirmation. |
 | ⌨️ **Terminal** | None. Works anywhere `curl` exists, including Windows 10+. | Run the **TerminalWakeCommand**, then the `ssh:` line it prints. |
+| 🤖 **Code or AI agent** | Use **WakePageUrl** and store the PIN as a secret. | Send the [JSON requests](RUNBOOK.md#-wake-from-a-terminal-or-code) for status, wake or confirmed stop. |
 | 📌 **Fixed IP** | Add a normal SSH entry with your fixed IP. | Wake first, then connect as usual. |
 | 🔁 **Automatic** (optional) | Add `ec2_up.py` to your SSH config. Needs Python, but no AWS tools. | Run your normal `ssh` command. It **waits while the instance wakes, then connects**, so there's nothing to retry. |
 
@@ -421,7 +423,7 @@ Host ec2-workspace
 
 ## Step 6: Test it once
 
-Follow the short live test in [TESTING.md](TESTING.md#-level-5-live-acceptance-cycle). It takes about 5 minutes: the instance stops, you wake it, and you check your files.
+Follow the short live test in [TESTING.md](TESTING.md#-level-5-live-acceptance-cycle). The instance stops, you wake it, and you check your files. The same guide covers uptime, the JSON API, and testing a manual stop.
 
 ---
 

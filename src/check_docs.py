@@ -23,6 +23,7 @@ FOREIGN_FLAGS = {
     "--association-id", "--filters", "--no-cli-pager", "--iam-instance-profile", "--since",
     "--no-pager", "--account-id", "--budget", "--notifications-with-subscribers",   # aws budgets create-budget
     "--table-name", "--key",   # aws dynamodb delete-item
+    "--remote",               # aws login
 }
 REMOVED_FLAGS = ("--proxy", "--port %p", "--key-file", "--dry-run", "--include-plan")
 REMOVED_WORDS = (

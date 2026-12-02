@@ -6,7 +6,7 @@
 #   bash install_guest.sh --uninstall [--purge]   (--purge also deletes the settings and saved state)
 # --topic, --wake-url  AlertTopicArn and WakePageUrl from the stack outputs (GuestInstallCommand).
 #              --topic none turns emails off (use it after removing the email address from the stack).
-# --name       Friendly name for emails, for example ubuntu-cp.
+# --name       Friendly name for emails, for example example-workspace.
 # --probe      Executable that exits 0 while background work runs and 1 when idle ("none" clears it).
 # --watch      Ready-made long-job check: stay on while builds, AI agents or training runs are working.
 #              Give a comma-separated list of builds, agents, training (no value means all three),

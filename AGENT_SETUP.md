@@ -22,7 +22,7 @@
 >
 > You choose your PIN yourself. The assistant never needs to repeat it.
 
-The rest of this page is written **for the AI agent**. It turns [SETUP.md](SETUP.md) into the same steps in order: rules, interview, discovery, plan, setup, checks and a hand-off report.
+The rest of this page is written **for the AI agent** setting up or updating the AWS stack. To operate an existing instance with its PIN, use the [Runbook's JSON requests](RUNBOOK.md#-wake-from-a-terminal-or-code).
 
 ---
 
@@ -50,8 +50,9 @@ The rest of this page is written **for the AI agent**. It turns [SETUP.md](SETUP
 3. **One Region only.** Use the project's selected Region, from AWS Settings → View all projects → Overview → Additional Info → Region, or from `aws configure get region`. Never create resources anywhere else.
 4. **No secrets through you or into the repo.**
    - The user chooses the wake PIN ([SETUP Step 1](SETUP.md#step-1-choose-your-pin)). The easiest and safest way is for them to type it into the stack form themselves. If you pass it for them, send it only as the hidden `WakePin` parameter, and never repeat it back, log it or write it to a file.
-   - Never write keys, account IDs, IPs or emails into repository files.
+   - Never write keys, account IDs, IPs or emails into repository files. Load the PIN from a secret store for API calls. Keep it out of URLs sent to the API, prompts, logs and examples.
 5. **Use what the user has.** Use an attached AWS MCP server first, then the AWS CLI. If you have neither, give the user CloudShell commands to run and ask them to paste the output.
+   - **Remote terminal:** If AWS CLI v2 is installed and the account supports console sign-in, the user can run `aws login --remote` in their own terminal. Have them enter the browser authorization code there. Verify the chosen account and Region before deploying. [AWS remote sign-in](https://docs.aws.amazon.com/cli/latest/reference/login/).
    - **New accounts:** CloudShell may refuse to start while AWS verifies the account ("account verification is in progress", up to two days). Then use the MCP server, or have the user deploy through the console upload.
 6. **Stop on surprises.** Report and ask on any of these:
    - an `UNSUPPORTED` finding;
@@ -85,7 +86,7 @@ If the user says "use the defaults", or leaves a question unanswered, take the *
 | Daily start | off | `WorkHoursStart` |
 | Long jobs | none. Offer `--watch` (builds, agents, training) first, and `--probe` for anything else | `--watch`, `--probe` |
 | Backup alarm | off | `BackupAlarmHours` |
-| Shell on the instance | the way they use today. Session Manager when discovery finds no SSH route | `EnableSessionManager` |
+| Shell and guest uptime | keep the existing shell. Use Session Manager if SSH is unavailable or if the user wants uptime and the guest is not already managed. | `EnableSessionManager` |
 | Temporary SSH rule | their IP only, for 30 minutes | `temp_ssh.sh --minutes` |
 | SSH login name | from the image: `ubuntu`, `ec2-user` or `admin` | `SshUser` |
 
@@ -167,7 +168,8 @@ Region:   <REGION>            Account: <ACCOUNT_ID>
 Instance: <INSTANCE_ID> (<NAME>, <OS>, <TYPE>)
 Stack:    ec2-idle (new | update)
 
-Creates:  wake page (Lambda + link), a small wrong-PIN counter table, permissions, 14-day logs
+Creates:  wake page and JSON API (Lambda + link), PIN counter, permissions, 14-day logs
+          read-only Systems Manager command for Linux uptime
           warning + stopped emails, subscription [if email]
           work-hours start <CRON>|<TIME_ZONE>   [if schedule]
           backup alarm, email only              [only if the user turns it on]
@@ -189,8 +191,8 @@ Expect:   a first test cycle sends 3 emails: setup test, one warning, one "stopp
 
 | # | Gate | Do | You should see |
 |---|---|---|---|
-| 4.1 | – | Ask the user for a PIN of 4 to 64 letters and numbers (SETUP Step 1). They may type it into the stack form themselves instead. | A PIN they remember |
-| 4.2 | G3 | Deploy the stack with the planned settings: with the CLI, use SETUP Step 2's command option; with an MCP server or SDK, see the recipe below. | `CREATE_COMPLETE` |
+| 4.1 | – | Have the user generate a random PIN in their password manager and enter it in the stack form, or use an approved secret store for programmatic deployment. | The PIN stays outside chat and the repo |
+| 4.2 | G3 | Deploy with the planned settings. For an update, review the change set and keep existing parameters unless the plan changes them. See SETUP Step 2 or the recipe below. | `CREATE_COMPLETE` or `UPDATE_COMPLETE` |
 | 4.3 | – | Read the outputs: `WakePageUrl`, `OneTapBookmark`, `TerminalWakeCommand`, `AlertTopicArn`, `GuestInstallCommand`, `ConnectInBrowser`, `TemporarySshCommand`, `AttachRoleCommand`. | An outputs table |
 | 4.4 | – | Ask the user to confirm the subscription email **now, before 4.7**, and wait for their "done". If they turned on the backup alarm, mention that an "ALARM" email may also arrive (see the plan). | The user confirms |
 | 4.5 | G4 | Attach the role, if `AttachRoleCommand` exists: `ec2:AssociateIamInstanceProfile`. Then **wait about 60 seconds** for it to take effect. | `"State": "associating"` |
@@ -203,18 +205,18 @@ Expect:   a first test cycle sends 3 emails: setup test, one warning, one "stopp
 <details>
 <summary><b>Deploy recipe for MCP servers and SDKs</b> (no <code>aws cloudformation deploy</code>)</summary>
 
-1. **Template.** Use the exact committed bytes of `src/ec2-idle-stack.yaml`, with LF line endings. The repository's `.gitattributes` keeps it LF even on Windows. It's about 39 KB, under the 51,200-byte limit for `TemplateBody`, so no S3 bucket is needed. If your tool can't read local files, embed the text in the call **as a raw string** (in Python, `r'''…'''`), because the template contains backslashes that a normal string would change. Check the length (it should match the file's size in the repository, with no `\r` characters) before sending.
+1. **Template.** Use the exact committed bytes of `src/ec2-idle-stack.yaml`, with LF line endings. The repository's `.gitattributes` keeps it LF even on Windows. Check that it fits the 51,200-byte inline `TemplateBody` limit. If your tool can't read local files, embed the text in the call **as a raw string** (in Python, `r'''…'''`), because the template contains backslashes that a normal string would change. Check the length (it should match the file's size in the repository, with no `\r` characters) before sending.
 2. **Create.** `cloudformation:CreateStack` with:
    - `StackName=ec2-idle`
    - `TemplateBody=<template>`
    - `Capabilities=["CAPABILITY_IAM"]`. The IAM resources are unnamed and there's no transform, so this is enough.
    - `OnFailure=ROLLBACK` (`CreateStack` only)
    - `Parameters=[{ParameterKey, ParameterValue}, …]`. Pass empty optional values as `""`.
-   - For an existing stack, use `UpdateStack` with the same arguments, except `OnFailure`, which it doesn't accept. For `Parameters`, set `UsePreviousValue=true` on the ones that stay the same.
-3. **Wait.** Poll `cloudformation:DescribeStacks` every 15 to 30 seconds until `CREATE_COMPLETE`, which takes about 2 to 3 minutes. Some MCP servers return before a long call finishes. If a call seems to hang, poll its task (for example `get_tasks`) or re-query the stack instead of sending it again. On `ROLLBACK_*`, read `DescribeStackEvents` for `ResourceStatusReason`, report it, and don't retry by yourself.
+   - For an existing stack, create and review an update change set before executing it. Use `UsePreviousValue=true` for parameters you are keeping, including the PIN.
+3. **Wait.** Poll `cloudformation:DescribeStacks` every 15 to 30 seconds until `CREATE_COMPLETE` or `UPDATE_COMPLETE`. Some MCP servers return before a long call finishes. If a call seems to hang, poll its task (for example `get_tasks`) or re-query the stack instead of sending it again. On `ROLLBACK_*`, read `DescribeStackEvents` for `ResourceStatusReason`, report it, and don't retry by yourself.
 4. **Outputs.** Read them from `DescribeStacks` → `Stacks[0].Outputs`.
 5. **Attach the role.** `ec2:AssociateIamInstanceProfile` with `InstanceId` and `IamInstanceProfile={"Name": "<profile from AttachRoleCommand>"}`. Check first with `DescribeIamInstanceProfileAssociations` that nothing is attached already.
-6. **Check the wake page.** `lambda:GetFunctionUrlConfig` should show `AuthType NONE`. An HTTPS `GET` of `WakePageUrl` without a browser `accept` header returns the instructions text.
+6. **Check the wake page.** `lambda:GetFunctionUrlConfig` should show `AuthType NONE`. An HTTPS `GET` with `Accept: application/json` returns the API guide. Status, wake and stop for the actual instance require a PIN in the JSON request body.
 
 </details>
 
@@ -224,11 +226,13 @@ Expect:   a first test cycle sends 3 emails: setup test, one warning, one "stopp
 
 | Check | Gate | How | Pass |
 |---|---|---|---|
-| Wake page answers | – | `curl <WAKE_URL>` | Instructions text |
-| PIN works | – | The user runs `curl -d pin=<PIN> <WAKE_URL>` | A `state:` line |
+| Wake page answers | – | Open **WakePageUrl** and send a separate `GET` with `Accept: application/json` | Browser page and JSON action list |
+| PIN works | – | The user selects **Check status**, or uses the JSON `status` action with their secret | EC2 state and connection details |
+| Uptime, if enabled | – | While running, compare **Uptime** or `uptimeSeconds` with `/proc/uptime` on the guest | Time since Linux boot matches at the time of the check |
+| Manual stop confirmation | – | From **Check status**, open the **Stop instance** prompt and cancel it | EC2 stays running |
 | Instance check | – | [TESTING Level 4](TESTING.md#-level-4-instance-check) | `All checks passed.` |
 | Timer is on | – | `systemctl list-timers ec2-idle.timer --no-pager` | Next run within 1 minute |
-| Live test | G5 | [TESTING Level 5](TESTING.md#-level-5-live-acceptance-cycle) | Email, stopped, woke, files intact |
+| Live test | G5 | [TESTING Level 5](TESTING.md#-level-5-live-acceptance-cycle) | Email, stopped, woke, files intact. Confirm any real manual stop separately. |
 
 ---
 
@@ -240,6 +244,7 @@ Finish with this. Show real values in chat only, never in repo files.
 DONE: EC2 idle stop and wake
 Wake page:      <WAKE_URL>  (bookmark it; your PIN is in your password manager)
 Terminal wake:  curl -d pin=<PIN> -d action=wake <WAKE_URL>
+JSON API:       same URL (status, wake, confirmed stop). PIN from secret storage.
 Auto-stop:      warn at <W> min, stop at <S> min; long-job check: <WATCH GROUPS and/or PATH | none>
 Schedule:       <CRON|TIME_ZONE | off>     IP: <FIXED_IP | changes each start>
 Email:          <EMAIL | none> (confirmed: yes/no)

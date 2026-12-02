@@ -36,7 +36,7 @@ while (($#)); do
 done
 
 [[ $command_name =~ ^(open|status|close)$ ]] || fail "the first word must be open, status or close"
-[[ $instance =~ ^i-[0-9a-f]+$ ]] || fail "give the instance ID, for example i-0abc1234def567890"
+[[ $instance =~ ^i-[0-9a-f]+$ ]] || fail "give the EC2 instance ID from your AWS console"
 [[ $minutes =~ ^[0-9]+$ ]] && ((minutes >= 1 && minutes <= 1440)) || fail "--minutes must be 1 to 1440"
 [[ $port =~ ^[0-9]+$ ]] && ((port >= 1 && port <= 65535)) || fail "--port must be 1 to 65535"
 command -v aws >/dev/null 2>&1 || fail "AWS CLI v2 is required. AWS CloudShell has it."
