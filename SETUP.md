@@ -290,7 +290,7 @@ The test email line appears only on the first install or when the email topic ch
 <details>
 <summary>Keep long jobs running after you disconnect</summary>
 
-By default, the instance stops 45 minutes after your last connection closes. If a build, an AI agent or a training run must keep going after you disconnect, you have two ways to tell the timer. You can use both. If either one says "busy", the instance stays on.
+By default, the instance stops 45 minutes after your last connection closes. If a build, an AI agent or a training run must keep going after you disconnect, you have three ways to tell the timer. You can use more than one. If any of them says "busy", the instance stays on.
 
 **Option 1: the ready-made check (easiest).** Run the installer again with `--watch`:
 
@@ -303,12 +303,12 @@ Leave the list out (`--watch` on its own) to watch all three. It is **off unless
 | Group | What keeps the instance on |
 |---|---|
 | `builds` | `make`, `cmake`, `ninja`, `cargo build`, `npm`, `yarn` or `pnpm` (install, ci, add, or run build), `pip install`, `docker build` and `docker buildx build` |
-| `agents` | `claude`, `codex` and `aider`, but **only while they are busy**. A newly started agent counts once, and after that only while it keeps using processor time between two checks, so an agent left open and idle does not keep the instance on. |
+| `agents` | `claude`, `codex` and `aider`, but **only while they are busy**. A newly started agent counts once, and after that only while it keeps using processor time between two checks, so an agent left open and idle does not keep the instance on. An agent running as a server that waits for requests (`codex remote-control`, `codex app-server`, `claude mcp serve` and similar) never counts. |
 | `training` | A `python` program whose script or module name has the word `train`, `fit` or `finetune` in it, for example `python train.py` or `python -m trainer.main` |
 
 Good to know:
 - It only recognises jobs that finish, such as `npm run build`. Things that run forever (`npm start`, `docker run`, a web server) are not counted.
-- Builds and training runs older than **12 hours** are ignored, so a forgotten job can't keep the instance on for ever. Change the limit with `--watch-hours 24` (1 to 720). Agents are not limited by age, because they only count while they work.
+- Builds and training runs older than **12 hours** are ignored, so a forgotten job can't keep the instance on for ever. Change the limit with `--watch-hours 24` (1 to 720). The same limit applies to idle locks (Option 3). Agents are not limited by age, because they only count while they work.
 - Jobs started with `nohup`, `sudo`, `timeout`, `uv run` or inside `tmux` still count, and so do options such as `npm --prefix app run build`.
 - It is a **best effort** helper. An agent that waits quietly for a slow reply can look idle, and a program with an unusual name is not recognised. For anything else, use Option 2.
 - To see what it found right now, run the `--check` command from the [Runbook](RUNBOOK.md#-fix-a-problem). It lists the watched jobs that are running.
@@ -337,6 +337,22 @@ Good to know:
 
 **You should see:** `OK    Workload probe works`.
 
+> [!WARNING]
+> A probe must answer "busy" only while real work runs. A probe that checks whether a service is *installed* or *enabled* says "busy" for ever, and the instance never stops.
+
+**Option 3: let the job hold the instance (an idle lock).** This is the standard Linux way for a program to say "I'm working, don't go idle". Nothing needs installing, and it is always on. Start the job through `systemd-inhibit`:
+
+```bash
+systemd-inhibit --what=idle --who=backtest --why="nightly run" python3 backtest.py
+```
+
+While the command runs, the instance stays on and the log says `Busy (idle lock: backtest (nightly run))`. When it ends, the lock ends with it. Any program or script can take one this way, without knowing about EC2.
+
+Good to know:
+- Only locks with `--what=idle` count. The `sleep` and `shutdown` locks that Ubuntu services hold all the time don't count.
+- A lock held longer than the `--watch-hours` limit (12 hours unless you change it) is ignored, so a forgotten lock can't keep the instance on for ever.
+- The `--check` command lists the idle locks held now. The installer tests the check with a short real lock. A `NOTE` there means this system can't use idle locks, so use Option 1 or 2 instead.
+
 </details>
 
 <details>
@@ -350,7 +366,7 @@ Good to know:
 | `--deps-only` | Check and install the prerequisites, show what was found, and stop. |
 | `--name my-dev-box` | A friendly name for the emails. |
 | `--watch builds,agents,training` | The ready-made long-job check from above. `--watch` alone watches all three, and `--watch off` turns it off. |
-| `--watch-hours 12` | Ignore builds and training runs older than this many hours (1 to 720). |
+| `--watch-hours 12` | Ignore builds, training runs and idle locks older than this many hours (1 to 720). |
 | `--probe /path` | Your own long-job check from above. `--probe none` removes it. |
 | `--test-email` | Send the setup test email again. |
 | `--monthly-email off` | Turn off the short "idle stop is still working" email you get once a month (only sent when you set up emails). `--monthly-email on` turns it back on. It is on by default. |

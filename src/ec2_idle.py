@@ -23,6 +23,12 @@ MAX_GAP_SECONDS = 300          # tolerate delayed runs on a busy host
 STOP_RETRY_SECONDS = 600
 PROC_ROOT = "/proc"
 SSM_WORKER = b"ssm-session-wor"  # /proc/<pid>/comm is cut to 15 characters
+# systemd-logind keeps one small file per inhibitor lock here (WHAT=, MODE=, WHO=, WHY=, PID=). Reading them
+# starts no program; `--check` proves on each host that a real lock taken with systemd-inhibit is seen.
+INHIBIT_ROOT = "/run/systemd/inhibit"
+LOCK_BLOCK_MODES = ("block", "block-weak")
+LOCK_TEXT_LIMIT = 60
+SELF_TEST_PREFIX = "ec2-idle-check-"
 
 # Ready-made long-job check (the WATCH setting).
 WATCH_GROUPS = ("builds", "agents", "training")
@@ -37,6 +43,9 @@ INTERPRETERS = frozenset(["node", "nodejs", "sh", "bash", "dash", "env"])
 BUILD_TOOLS = frozenset(["make", "gmake", "cmake", "ninja"])
 PACKAGE_MANAGERS = frozenset(["npm", "yarn", "pnpm"])
 AGENT_NAMES = frozenset(["claude", "codex", "aider"])
+# Agent modes that wait for requests instead of doing work ("codex remote-control", "claude mcp serve"). Such a
+# server stays open for days and uses a little CPU while it waits, which must not count as an agent working.
+AGENT_SERVER_MODES = frozenset(["remote-control", "serve", "app-server", "mcp", "mcp-server", "login"])
 WATCH_SCRIPTS = AGENT_NAMES | frozenset(["pip", "pip3"])   # programs that may be started as "python <name>"
 TRAIN_WORDS = frozenset(["train", "trainer", "training", "fit", "finetune", "finetuning"])
 OWN_FILES = ("ec2_idle.py", "install_guest.sh")
@@ -135,6 +144,90 @@ def ssm_session():
     return False
 
 
+def _lock_text(value):
+    """WHO and WHY come from other programs: keep them printable and short for the log."""
+    text = "".join(c if " " <= c <= "~" else "?" for c in value.strip())
+    return text if len(text) <= LOCK_TEXT_LIMIT else text[:LOCK_TEXT_LIMIT - 3] + "..."
+
+
+def idle_locks(now=None):
+    """List the idle inhibitor locks held right now: [{"who", "why", "age"}], age in seconds.
+
+    Any program can ask for one, the standard Linux way, with an end of its own choosing:
+        systemd-inhibit --what=idle --who=backtest --why="nightly run" <command>
+    Only locks that block idle handling count. A lock whose holder has already exited is skipped. Without logind's
+    folder (no systemd, or nobody ever took a lock) the answer is an empty list, never an error.
+    """
+    now = time.time() if now is None else now
+    try:
+        with os.scandir(INHIBIT_ROOT) as found:
+            entries = list(found)
+    except OSError:
+        return []
+    locks = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue      # the matching ".ref" pipes, which only logind may open
+        try:
+            with open(entry.path, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read(4096)
+            age = max(0.0, now - os.stat(entry.path).st_mtime)
+        except OSError:
+            continue      # released while scanning
+        fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line and not line.startswith("#"))
+        if "idle" not in fields.get("WHAT", "").split(":") or fields.get("MODE") not in LOCK_BLOCK_MODES:
+            continue
+        pid = fields.get("PID", "")
+        if pid.isdigit() and os.path.isdir(PROC_ROOT) and not os.path.exists(os.path.join(PROC_ROOT, pid)):
+            continue      # the holder is gone and logind has not tidied up yet
+        locks.append({"who": _lock_text(fields.get("WHO", "")) or "unnamed",
+                      "why": _lock_text(fields.get("WHY", "")), "age": age})
+    return sorted(locks, key=lambda lock: (lock["who"], lock["why"]))
+
+
+def idle_lock_busy(max_hours):
+    """Return "idle lock: <who> (<why>)" while a lock younger than max_hours is held, otherwise None."""
+    for lock in idle_locks():
+        if lock["who"].startswith(SELF_TEST_PREFIX):
+            continue      # the short lock that `--check` takes to test this reader
+        if lock["age"] <= max_hours * 3600:
+            return "idle lock: " + lock["who"] + (" (%s)" % lock["why"] if lock["why"] else "")
+    return None
+
+
+def idle_lock_self_test(seconds=3):
+    """Take a real idle lock with systemd-inhibit and see whether idle_locks() finds it.
+
+    True: seen. False: taken but not seen (this system keeps locks elsewhere). None: could not be tried.
+    """
+    import shutil
+    tool = shutil.which("systemd-inhibit")
+    if not tool or not os.path.isdir("/run/systemd/system"):
+        return None
+    marker = SELF_TEST_PREFIX + str(os.getpid())
+    try:
+        holder = subprocess.Popen([tool, "--what=idle", "--who=" + marker, "--why=setup check",
+                                   "--mode=block", "sleep", "30"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    try:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if holder.poll() is not None:
+                return None   # not allowed to take a lock (for example no permission): nothing to learn
+            if any(lock["who"] == marker for lock in idle_locks()):
+                return True
+            time.sleep(0.1)
+        return False
+    finally:
+        holder.terminate()
+        try:
+            holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+
+
 def _is_python(name):
     return name == "python" or (name.startswith("python") and name[6:].replace(".", "").isdigit())
 
@@ -213,6 +306,8 @@ def classify(argv):
     if cmd == "docker" and (first == "build" or (first == "buildx" and second in ("build", "bake"))):
         return "builds", "docker build"
     if cmd in AGENT_NAMES:
+        if AGENT_SERVER_MODES.intersection(args):
+            return None    # a server waiting for agent work, not agent work
         return "agents", cmd
     if _is_python(cmd):
         target = args[1] if args[:1] == ["-m"] and len(args) > 1 else (positional[0] if positional else "")
@@ -294,12 +389,15 @@ def watch_busy(cfg, cpu_path):
     return reason
 
 
-def busy_reason(probe, check_sessions=True, watched=None):
+def busy_reason(probe, check_sessions=True, watched=None, lock_hours=WATCH_DEFAULT_HOURS):
     if check_sessions:
         if remote_sessions():
             return "remote login session"
         if ssm_session():
             return "Session Manager session"
+        held = idle_lock_busy(lock_hours)
+        if held:
+            return held
     if watched:
         reason = watched()
         if reason:
@@ -731,7 +829,7 @@ def watch(cfg, state_path, health_path=None):
 
     def activity():
         try:
-            return busy_reason(cfg.probe, watched=watched)
+            return busy_reason(cfg.probe, watched=watched, lock_hours=cfg.watch_max)
         except (OSError, subprocess.SubprocessError, RuntimeError):
             record(state_path, {})
             raise
@@ -814,6 +912,20 @@ def check(cfg, expect_session=False, test_email=False):
         ok(f"Session Manager check works (open: {'yes' if ssm_session() else 'no'})")
     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
         fail(f"Session Manager check failed: {error}")
+    locks = [lock for lock in idle_locks() if not lock["who"].startswith(SELF_TEST_PREFIX)]
+    seen = idle_lock_self_test()
+    if seen:
+        ok("Idle-lock check works (tested with systemd-inhibit; %d held now)" % len(locks))
+    elif seen is None:
+        print("NOTE  Idle-lock check not tested here (systemd-inhibit could not take a lock). "
+              "Use --watch or --probe for long jobs.")
+    else:
+        print("NOTE  This system keeps idle locks where the timer cannot read them, so programs that hold one "
+              "(systemd-inhibit --what=idle) will not keep the instance on. Use --watch or --probe for long jobs.")
+    for lock in locks:
+        note = ("held %.0f hours, too old, ignored" % (lock["age"] / 3600) if lock["age"] > cfg.watch_max * 3600
+                else "counts as busy, held %.0f minutes" % (lock["age"] / 60))
+        print("      idle lock: %s%s (%s)" % (lock["who"], " - " + lock["why"] if lock["why"] else "", note))
     if cfg.watch:
         try:
             jobs = watch_scan(cfg.watch)

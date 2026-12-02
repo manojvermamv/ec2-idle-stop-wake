@@ -33,7 +33,7 @@ Your EC2 instance (a computer you rent from AWS) turns itself off when you stop 
 | 🌐 | **Wake page** | Enter your PIN to wake the instance or check its state, uptime and IP address. Copy the SSH command, or choose **Stop instance** and confirm to stop it. The eye button shows or hides the PIN. |
 | ⌨️ | **Terminal and JSON API** | Use a terminal to wake and wait, or call the PIN-protected JSON API from scripts and AI agents for status, wake and stop. See the [Runbook](RUNBOOK.md#-wake-from-a-terminal-or-code). |
 | ⏰ | **Work-hours start** (optional) | It starts on a timetable you choose, for example 9:00 on weekdays. |
-| 🛡️ | **Protects your work** | Open connections (SSH, VS Code, Cursor and others) keep it awake. You can also keep it awake for long builds, AI agents and training runs that carry on after you disconnect, with one option (`--watch`) or your own check. |
+| 🛡️ | **Protects your work** | Open connections (SSH, VS Code, Cursor and others) keep it awake. You can also keep it awake for long builds, AI agents and training runs that carry on after you disconnect, with one option (`--watch`), your own check, or the standard Linux idle lock (`systemd-inhibit`). |
 | 🧯 | **Safe by design** | Random internet traffic can't keep it awake, a broken email can't stop it from stopping, and an optional backup alarm can tell you if the timer ever stops working. |
 | 💾 | **Nothing is lost** | Stopping is like shutting a laptop lid. Your files, programs and settings stay on the disk. |
 

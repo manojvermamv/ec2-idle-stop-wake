@@ -16,6 +16,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -24,6 +25,21 @@ import ec2_idle
 import ec2_up
 
 HERE = Path(__file__).resolve().parent
+
+
+_NO_LOCKS = patch.object(ec2_idle, "INHIBIT_ROOT", str(HERE / "no-such-inhibit-folder"))
+_NO_LOCK_TEST = patch.object(ec2_idle, "idle_lock_self_test", return_value=None)
+
+
+def setUpModule():
+    # The host's real idle locks (a desktop can hold some) must never change a test's answer.
+    _NO_LOCKS.start()
+    _NO_LOCK_TEST.start()
+
+
+def tearDownModule():
+    _NO_LOCK_TEST.stop()
+    _NO_LOCKS.stop()
 
 
 class Case(unittest.TestCase):
@@ -322,6 +338,107 @@ class ActivityTests(Case):
             ec2_idle.ssm_session()
 
 
+class IdleLockTests(Case):
+    """Idle inhibitor locks (systemd-inhibit --what=idle), against a fake logind folder in logind's own format."""
+
+    def setUp(self):
+        self.root = self.enter(tempfile.TemporaryDirectory())
+        self.proc = self.enter(tempfile.TemporaryDirectory())
+        self.enter(patch.object(ec2_idle, "INHIBIT_ROOT", self.root))
+        self.enter(patch.object(ec2_idle, "PROC_ROOT", self.proc))
+        self.ids = itertools.count(10)
+
+    def lock(self, what="idle", mode="block", who="backtest", why="nightly run", pid="4242", hours=0.0):
+        lock_id = str(next(self.ids))
+        if pid:
+            Path(self.proc, pid).mkdir(exist_ok=True)
+        path = Path(self.root, lock_id)
+        path.write_text("# This is private data. Do not parse.\nWHAT=%s\nMODE=%s\nUID=1000\nPID=%s\nWHO=%s\n"
+                        "WHY=%s\nFIFO=%s.ref\n" % (what, mode, pid, who, why, path), encoding="utf-8")
+        Path(self.root, lock_id + ".ref").write_text("")   # logind's pipe, never read
+        stamp = time.time() - hours * 3600
+        os.utime(str(path), (stamp, stamp))
+        return path
+
+    def test_an_idle_lock_keeps_the_instance_on(self):
+        self.assertIsNone(ec2_idle.idle_lock_busy(12))
+        self.lock()
+        self.assertEqual(ec2_idle.idle_lock_busy(12), "idle lock: backtest (nightly run)")
+        with patch.object(ec2_idle, "remote_sessions", return_value=0), \
+                patch.object(ec2_idle, "ssm_session", return_value=False), \
+                patch.object(ec2_idle, "run") as run:
+            self.assertEqual(ec2_idle.busy_reason("/probe", watched=lambda: "watched job: make"),
+                             "idle lock: backtest (nightly run)")
+            run.assert_not_called()                          # answered before the probe runs
+
+    def test_only_idle_locks_that_block_count(self):
+        # What a plain Ubuntu server holds all the time: these must never keep it on.
+        self.lock(what="sleep", mode="delay", who="ModemManager", why="ModemManager needs to reset devices")
+        self.lock(what="shutdown", mode="delay", who="Unattended Upgrades Shutdown", why="Stop ongoing upgrades")
+        self.lock(what="handle-lid-switch", who="desktop")
+        self.assertEqual(ec2_idle.idle_locks(), [])
+        self.lock(what="sleep:idle", mode="block-weak", who="player", why="")
+        self.assertEqual(ec2_idle.idle_lock_busy(12), "idle lock: player")
+
+    def test_old_locks_and_locks_of_ended_programs_are_ignored(self):
+        self.lock(who="forgotten", hours=13)
+        self.lock(who="ended", pid="999")
+        os.rmdir(str(Path(self.proc, "999")))
+        self.assertIsNone(ec2_idle.idle_lock_busy(12))
+        self.assertEqual(ec2_idle.idle_lock_busy(24), "idle lock: forgotten (nightly run)")
+        self.assertEqual([lock["who"] for lock in ec2_idle.idle_locks()], ["forgotten"])
+
+    def test_the_setup_check_lock_never_counts(self):
+        self.lock(who=ec2_idle.SELF_TEST_PREFIX + "77")
+        self.assertIsNone(ec2_idle.idle_lock_busy(12))
+
+    def test_odd_files_and_text_are_handled(self):
+        Path(self.root, "notes").write_text("WHAT=idle\nMODE=block\n")   # not a lock id
+        Path(self.root, "11").write_text("garbage without fields")
+        self.assertEqual(ec2_idle.idle_locks(), [])
+        self.lock(who="x" * 80, why="tab\there")
+        (lock,) = ec2_idle.idle_locks()
+        self.assertEqual(len(lock["who"]), ec2_idle.LOCK_TEXT_LIMIT)
+        self.assertTrue(lock["who"].endswith("..."))
+        self.assertEqual(lock["why"], "tab?here")
+        with patch.object(ec2_idle, "INHIBIT_ROOT", str(Path(self.root, "missing"))):
+            self.assertEqual(ec2_idle.idle_locks(), [])
+
+    def test_timer_logs_the_lock_and_cap_follows_watch_hours(self):
+        self.lock(who="at hold", why="backtest", hours=20)
+        state = Path(self.proc, "state.json")
+        for hours, expected in (("12", "Idle for"), ("24", "Busy (idle lock: at hold (backtest)). Idle clock reset.")):
+            output = io.StringIO()
+            with self.subTest(hours=hours), \
+                    patch.object(ec2_idle, "remote_sessions", return_value=0), \
+                    patch.object(ec2_idle, "ssm_session", return_value=False), \
+                    patch.object(ec2_idle.time, "monotonic", return_value=1000), \
+                    contextlib.redirect_stdout(output):
+                ec2_idle.watch(ec2_idle.load_config({"WATCH_MAX_HOURS": hours}), state)
+                self.assertIn(expected, output.getvalue())
+
+    def test_check_lists_locks_and_reports_the_self_test(self):
+        self.lock(who="at hold", why="backtest", hours=0.5)
+        self.lock(who="old", why="", hours=30)
+        self.enter(patch.object(ec2_idle, "remote_sessions", return_value=1))
+        self.enter(patch.object(ec2_idle, "ssm_session", return_value=False))
+        self.enter(patch.object(ec2_idle, "instance_context", return_value={
+            "instance_id": "i-test", "region": "test-region", "role": "test-role"}))
+        self.enter(patch.object(ec2_idle, "stop_instance", side_effect=ec2_idle.AwsError("DryRunOperation", "ok")))
+        cfg = ec2_idle.load_config({})
+        for result, expected in ((True, "OK    Idle-lock check works (tested with systemd-inhibit; 2 held now)"),
+                                 (False, "NOTE  This system keeps idle locks where the timer cannot read them"),
+                                 (None, "NOTE  Idle-lock check not tested here")):
+            out = io.StringIO()
+            with self.subTest(result=result), \
+                    patch.object(ec2_idle, "idle_lock_self_test", return_value=result), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(ec2_idle.check(cfg), 0)    # a note, never a failed install
+                self.assertIn(expected, out.getvalue())
+                self.assertIn("idle lock: at hold - backtest (counts as busy, held 30 minutes)", out.getvalue())
+                self.assertIn("idle lock: old (held 30 hours, too old, ignored)", out.getvalue())
+
+
 def find_bash():
     """A working bash for the installer snippets, or None (a Windows stub does not count)."""
     try:
@@ -402,6 +519,23 @@ class WatchTests(Case):
         self.assertEqual(ec2_idle.classify(["node", "/usr/local/bin/claude"]), ("agents", "claude"))
         self.assertEqual(ec2_idle.classify(["python3", "/usr/local/bin/aider", "--model", "x"]), ("agents", "aider"))
         self.assertEqual(ec2_idle.classify(["codex", "exec"]), ("agents", "codex"))
+
+    def test_agent_servers_waiting_for_work_do_not_count(self):
+        found = ec2_idle.classify
+        # Real command lines from a host that never stopped: the Codex server counted as a working agent.
+        self.assertIsNone(found(["/home/ubuntu/.local/bin/codex", "-c",
+                                 'openai_base_url="http://127.0.0.1:46629/backend-api/codex"', "remote-control"]))
+        self.assertIsNone(found(["/home/ubuntu/.local/bin/agy", "remote-control", "serve"]))
+        self.assertIsNone(found(["python3", "/home/ubuntu/mycodex/bin/mycodex", "__remote-serve"]))
+        for argv in (["codex", "app-server"], ["codex", "mcp-server"], ["codex", "login"],
+                     ["node", "/usr/local/bin/claude", "mcp", "serve"], ["claude", "remote-control"]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(found(argv))
+        # Agents doing work still count, including a prompt that merely contains a server word.
+        self.assertEqual(found(["codex", "exec", "fix the tests"]), ("agents", "codex"))
+        self.assertEqual(found(["claude", "-p", "serve the docs folder"]), ("agents", "claude"))
+        self.add("codex", "-c", "x=1", "remote-control", cpu=1000)
+        self.assertIsNone(self.busy())
 
     def test_wrapped_and_option_heavy_commands_are_found(self):
         found = ec2_idle.classify

@@ -90,13 +90,18 @@ stateDiagram-v2
 |---|---|
 | A logged-in SSH connection, including VS Code and Cursor | Random internet traffic hitting the SSH port, which never logs in |
 | EC2 Instance Connect and Session Manager sessions | An editor window you already closed |
+| A program holding an idle lock (`systemd-inhibit --what=idle`) | The `sleep` and `shutdown` locks that system services hold all the time |
 | Builds, busy AI agents and training runs, if you turned on `--watch` | Web apps used without an SSH login |
-| Anything your own long-job check (probe) reports as busy | Background jobs that neither check covers |
-| | An AI agent left open and idle, or a build or training run older than 12 hours |
+| Anything your own long-job check (probe) reports as busy | Background jobs that no check covers |
+| | An AI agent left open and idle, or an agent server waiting for requests (`codex remote-control`) |
+| | A build, training run or idle lock older than 12 hours |
+| | A service that is merely installed, enabled or running, unless a check reports it as busy |
 
-The timer logs the first blocker it finds. It checks remote login sessions, Session Manager, watched jobs, then the custom probe. The probe returns 0 for busy, 1 for idle, and another exit status for an error. An enabled or running service keeps the instance on only if a configured check reports it as busy.
+The timer logs the first blocker it finds. It checks remote login sessions, Session Manager, idle locks, watched jobs, then the custom probe. The probe returns 0 for busy, 1 for idle, and another exit status for an error. An enabled or running service keeps the instance on only if a configured check reports it as busy.
 
 The ready-made check (`--watch`) reads the process list from `/proc`, so it starts no other program and needs nothing installed. It only lists commands that finish (`npm run build` yes, `npm start` no) and skips zombie and stopped processes. A newly started agent counts once, and after that only while its processor time grows between two checks, and the timer never counts itself or its installer. It is best effort, so use your own probe for anything it doesn't recognise.
+
+An idle lock is the standard Linux way for any program to say "I'm working": `systemd-inhibit --what=idle <command>` holds one while the command runs. The timer reads systemd-logind's lock files in `/run/systemd/inhibit`, so this check also starts no program. logind calls that folder private, so `--check` takes a short real lock and confirms the timer sees it, on every host where you install it. A lock whose program has ended is skipped.
 
 ---
 

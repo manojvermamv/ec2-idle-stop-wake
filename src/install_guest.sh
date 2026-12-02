@@ -11,7 +11,7 @@
 # --watch      Ready-made long-job check: stay on while builds, AI agents or training runs are working.
 #              Give a comma-separated list of builds, agents, training (no value means all three),
 #              or "--watch off" to turn it off. Off unless you ask for it.
-# --watch-hours  Ignore builds and training runs older than this many hours (1 to 720, default 12).
+# --watch-hours  Ignore builds, training runs and idle locks older than this many hours (1 to 720, default 12).
 # --monthly-email on|off  One short "still working" email a month while the instance runs (default on,
 #              needs --topic).
 # --python     Use this Python (3.6 or newer). Without it, the best one found is used.
