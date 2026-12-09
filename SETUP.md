@@ -131,7 +131,8 @@ aws cloudformation deploy --stack-name ec2-idle --template-file ec2-idle-stack.y
   NotificationEmail=<EMAIL_OR_EMPTY> \
   WorkHoursStart='<SCHEDULE_OR_EMPTY>' \
   WarnMinutes=<WARN> StopMinutes=<STOP> EnableSessionManager=<yes_OR_no> \
-  EbsKmsKeyArn=<KMS_KEY_ARN_OR_EMPTY>
+  EbsKmsKeyArn=<KMS_KEY_ARN_OR_EMPTY> \
+  EbsKmsKeyArns=<ADDITIONAL_KMS_KEY_ARNS_OR_EMPTY>
 aws cloudformation describe-stacks --stack-name ec2-idle --query 'Stacks[0].Outputs' --output table
 ```
 
@@ -146,7 +147,8 @@ aws cloudformation describe-stacks --stack-name ec2-idle --query 'Stacks[0].Outp
 | `WakePin` | required | Your PIN from Step 1 (4 to 64 letters and numbers). CloudFormation masks it in stack details. |
 | `InstanceRoleName` | empty | Your existing role name. If empty, a new role is created. |
 | `SshUser` | required | Login name shown in the connect command: `ubuntu` on Ubuntu, `ec2-user` on Amazon Linux, `admin` on Debian. |
-| `EbsKmsKeyArn` | empty | Only needed if your disk uses your own encryption key. |
+| `EbsKmsKeyArn` | empty | One customer-managed EBS key ARN. Keep the value when updating an existing stack that already uses it. |
+| `EbsKmsKeyArns` | empty | Additional customer-managed EBS key ARNs in the instance's Region, separated by commas with no spaces. Both fields accept multi-Region key IDs. |
 | `NotificationEmail` | empty | Where idle warning and stopped emails go. CloudFormation masks it in stack details. |
 | `WorkHoursStart` | empty | Optional daily start: a cron expression, then optionally `\|` and a time zone, for example `cron(0 9 ? * MON-FRI *)\|Asia/Kolkata`. Without a time zone it runs in UTC, and it follows daylight saving when you give a zone. [Cron format](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html#cron-based) |
 | `WarnMinutes` | `30` | Idle minutes before the warning email. It goes into the install command in **GuestInstallCommand**. |

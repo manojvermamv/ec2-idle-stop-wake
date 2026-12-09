@@ -5,9 +5,8 @@ ec2-idle.timer runs this once a minute. It needs Python 3.6 or newer, systemd an
 an instance role. AWS calls are signed with the standard library, so the AWS CLI
 is not required. Run with --check once after installing to verify the host.
 
-Built to stay light on small or busy hosts: a normal check starts no other
-programs (sessions come from systemd's sd-login library, Session Manager from
-/proc), and the network code is imported only when an email or stop is due.
+Sessions come from systemd and /proc. While idle, the timer checks the journal
+for brief SSH logins between ticks. Network code loads only when needed.
 """
 
 import json
@@ -23,6 +22,7 @@ MAX_GAP_SECONDS = 300          # tolerate delayed runs on a busy host
 STOP_RETRY_SECONDS = 600
 PROC_ROOT = "/proc"
 SSM_WORKER = b"ssm-session-wor"  # /proc/<pid>/comm is cut to 15 characters
+SSH_WORKERS = ("sshd", "sshd-session")
 # systemd-logind keeps one small file per inhibitor lock here (WHAT=, MODE=, WHO=, WHY=, PID=). Reading them
 # starts no program; `--check` proves on each host that a real lock taken with systemd-inhibit is seen.
 INHIBIT_ROOT = "/run/systemd/inhibit"
@@ -124,6 +124,64 @@ def remote_sessions():
         return _sessions_sd_login()
     except (OSError, AttributeError):
         return _sessions_loginctl()
+
+
+def ssh_session():
+    """Recognize an authenticated OpenSSH worker even without a logind session."""
+    if not os.path.isdir(PROC_ROOT):
+        return False
+    for process in Path(PROC_ROOT).iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            name = (process / "comm").read_text(encoding="utf-8", errors="replace").strip()
+            if name not in SSH_WORKERS:
+                continue
+            with (process / "cmdline").open("rb") as command:
+                title = command.read(1024).split(b"\0", 1)[0]
+            prefix = name.encode("ascii") + b": "
+            # A post-authentication worker uses just the login name, optionally
+            # followed by @pts/... or @notty. Listeners and pre-auth workers
+            # include arguments or markers such as [accepted], [net] and [priv].
+            if not title.startswith(prefix):
+                continue
+            label = title[len(prefix):]
+            user = label.split(b"@", 1)[0]
+            if not user or b"/" in user or b"[" in label or len(label.split()) != 1:
+                continue
+            executable = process / "exe"
+            if Path(os.readlink(str(executable))).name != name:
+                continue
+            metadata = executable.stat()
+            if metadata.st_uid == 0 and metadata.st_mode & 0o022 == 0:
+                return True
+        except OSError:
+            continue  # the process may have exited while scanning
+    return False
+
+
+def ssh_login_since(last_tick):
+    """Look for successful OpenSSH authentication after the last idle sample."""
+    if not isinstance(last_tick, (int, float)) or not 0 <= time.monotonic() - last_tick <= MAX_GAP_SECONDS:
+        return False  # the idle clock starts fresh when there is no recent sample
+    names = SSH_WORKERS + ("sshd-auth",)
+    try:
+        result = run("journalctl", "--boot", "--no-pager", "--quiet", "--output=json",
+                     "--since=-6min", "_UID=0", *("_COMM=" + name for name in names), timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if result.returncode:
+        return False
+    for line in result.stdout.splitlines():
+        try:
+            entry = json.loads(line)
+            if (entry["_UID"] == "0" and Path(entry["_EXE"]).name in names
+                    and entry["MESSAGE"].startswith("Accepted ")
+                    and int(entry["__MONOTONIC_TIMESTAMP"]) > last_tick * 1_000_000):
+                return True
+        except (KeyError, AttributeError, TypeError, ValueError):
+            continue
+    return False
 
 
 def ssm_session():
@@ -361,12 +419,13 @@ def watch_scan(groups):
     return jobs
 
 
-def watch_busy(cfg, cpu_path):
+def watch_busy(cfg, cpu_path, *, scheduled=True, first_busy=None):
     """Return "watched job: <name>" while a watched long job runs, otherwise None.
 
     Builds and training runs older than WATCH_MAX_HOURS are ignored. An agent counts only while
     its CPU time grows between checks (the last readings are kept in cpu_path), so an agent left
     open and idle never keeps the instance on. An agent server counts from its second busy check in a row.
+    Only scheduled checks save CPU samples. first_busy collects tentative server activity for stop checks.
     """
     before = load(cpu_path)
     after = {}
@@ -381,7 +440,9 @@ def watch_busy(cfg, cpu_path):
             if job["name"].endswith(SERVER_SUFFIX):
                 if working:
                     after["busy:" + job["key"]] = True
-                if not (working and before.get("busy:" + job["key"])):
+                if not (working and scheduled and before.get("busy:" + job["key"])):
+                    if working and first_busy is not None:
+                        first_busy.append(job["name"])
                     continue
             # A newly seen agent counts as activity once, because it has just started. After that it counts
             # only while its CPU time keeps growing.
@@ -390,15 +451,19 @@ def watch_busy(cfg, cpu_path):
         elif job["age"] > limit:
             continue
         reason = reason or "watched job: " + job["name"]
-    if after != before:
+    if scheduled and after != before:
         record(cpu_path, after)
     return reason
 
 
-def busy_reason(probe, check_sessions=True, watched=None, lock_hours=WATCH_DEFAULT_HOURS):
+def busy_reason(probe, check_sessions=True, watched=None, lock_hours=WATCH_DEFAULT_HOURS, last_tick=None):
     if check_sessions:
         if remote_sessions():
             return "remote login session"
+        if ssh_session():
+            return "authenticated SSH connection"
+        if ssh_login_since(last_tick):
+            return "SSH login since previous check"
         if ssm_session():
             return "Session Manager session"
         held = idle_lock_busy(lock_hours)
@@ -493,6 +558,8 @@ def instance_context():
                                "Modify IAM role), wait a minute, then run this again") from None
         credentials = json.loads(_imds(
             connection, "GET", f"/latest/meta-data/iam/security-credentials/{role}", headers))
+    except http.client.HTTPException as error:
+        raise RuntimeError(f"Instance metadata request failed: {error}") from error
     finally:
         connection.close()
     return {"instance_id": identity["instanceId"], "region": identity["region"],
@@ -516,6 +583,8 @@ def aws_call(ctx, service, region, params):
         connection.request("POST", "/", body=body.encode("utf-8"), headers=headers)
         response = connection.getresponse()
         data = response.read().decode("utf-8", "replace")
+    except http.client.HTTPException as error:
+        raise RuntimeError(f"{service} request failed: {error}") from error
     finally:
         connection.close()
     if response.status == 200:
@@ -531,8 +600,17 @@ def plain_subject(subject):
     return "".join(c if " " <= c <= "~" else "?" for c in subject)[:99]
 
 
+def topic_region(topic):
+    """Return the Region in an SNS topic ARN, or raise ValueError if the ARN is malformed."""
+    import re
+    match = re.fullmatch(r"arn:[a-z-]+:sns:([a-z0-9-]+):[0-9]{12}:[A-Za-z0-9_-]{1,256}", topic)
+    if not match:
+        raise ValueError("SNS_TOPIC_ARN must be an SNS topic ARN or empty")
+    return match.group(1)
+
+
 def publish(ctx, topic_arn, subject, message):
-    region = topic_arn.split(":")[3] or ctx["region"]
+    region = topic_region(topic_arn)
     aws_call(ctx, "sns", region, {"Action": "Publish", "Version": "2010-03-31",
                                   "TopicArn": topic_arn, "Subject": plain_subject(subject),
                                   "Message": message})
@@ -607,8 +685,13 @@ def advance(state, now, busy):
     if busy:
         return {}
     if not 0 <= now - state.get("last", -10 * MAX_GAP_SECONDS) <= MAX_GAP_SECONDS:
-        state = {"since": now, "warned": None}
+        state = {**stop_marker(state), "since": now, "warned": None}
     return {**state, "last": now}
+
+
+def stop_marker(state):
+    """Keep an outstanding stop request until a check confirms renewed activity."""
+    return {"stop_requested": state["stop_requested"]} if "stop_requested" in state else {}
 
 
 def record(path, state):
@@ -653,7 +736,7 @@ def parse_watch_hours(text):
     return int(text)
 
 
-def load_config(env):
+def load_config(env, *, allow_invalid_topic=False):
     if env.get("IDLE_MODE") == "dry-run":   # an old settings file: refuse rather than start stopping for real
         raise ValueError("Dry-run mode was removed. Delete the IDLE_MODE line from /etc/ec2-idle.conf, "
                          "or run install_guest.sh --uninstall --purge.")
@@ -669,20 +752,35 @@ def load_config(env):
         monthly=parse_on_off("MONTHLY_EMAIL", env.get("MONTHLY_EMAIL", "on")),
         watch=parse_watch(env.get("WATCH", "")),
         watch_max=parse_watch_hours(env.get("WATCH_MAX_HOURS", str(WATCH_DEFAULT_HOURS))),
+        dry_run=False,
     )
     if not 0 < cfg.warn < cfg.stop or cfg.retries < 1 or cfg.email_gap < 0:
         raise ValueError("Check WARN_MINUTES, STOP_MINUTES, WARN_RETRIES and WARN_EMAIL_GAP_MINUTES")
-    if cfg.topic and not cfg.topic.startswith("arn:"):
-        raise ValueError("SNS_TOPIC_ARN must be an SNS topic ARN or empty")
+    if cfg.topic and not allow_invalid_topic:
+        topic_region(cfg.topic)
     if cfg.wake_url and not cfg.wake_url.startswith("https://"):
         raise ValueError("WAKE_PAGE_URL must start with https:// or be empty")
     return cfg
 
 
+def watch_context(cfg):
+    if cfg.dry_run:
+        return {"instance_id": "i-dry-run", "region": "dry-run"}
+    return instance_context()
+
+
+def notify(cfg, ctx, subject, message):
+    if cfg.dry_run:
+        topic_region(cfg.topic)
+        print(f"DRY RUN: Would send SNS email: {plain_subject(subject)}")
+        return
+    publish(ctx, cfg.topic, subject, message)
+
+
 def send_warning(cfg, ctx, state, emails, emails_path, state_path, context_error=None):
     """Send the warning email at most once per WARN_EMAIL_GAP_MINUTES."""
     last = emails.get("warned_at")
-    if last is not None and time.time() - last < cfg.email_gap:
+    if isinstance(last, (int, float)) and time.time() - last < cfg.email_gap:
         print(f"Warning email skipped: one was sent {(time.time() - last) / 60:.0f} minutes ago "
               f"(limit: one per {cfg.email_gap // 60} minutes).")
         return
@@ -692,11 +790,12 @@ def send_warning(cfg, ctx, state, emails, emails_path, state_path, context_error
     try:
         if ctx is None:   # no credentials yet: count it like a failed email, so the stop is never held back
             raise RuntimeError(f"could not read this instance's details ({context_error})")
-        publish(ctx, cfg.topic, *warning_email(cfg, ctx))
+        notify(cfg, ctx, *warning_email(cfg, ctx))
         emails["warned_at"] = time.time()
         record(emails_path, emails)
-        print("Warning email accepted by SNS.")
-    except (OSError, RuntimeError) as error:
+        if not cfg.dry_run:
+            print("Warning email accepted by SNS.")
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
         state["warn_failures"] = state.get("warn_failures", 0) + 1
         if state["warn_failures"] < cfg.retries:
             record(state_path, state)
@@ -795,31 +894,32 @@ def health_email(cfg, health_path):
     stops = health.get("stops")
     last = stops.get(previous_month(month), 0) if isinstance(stops, dict) else 0
     try:
-        ctx = instance_context()
-        publish(ctx, cfg.topic, *health_email_text(cfg, ctx, month, last if isinstance(last, int) else 0))
+        ctx = watch_context(cfg)
+        notify(cfg, ctx, *health_email_text(cfg, ctx, month, last if isinstance(last, int) else 0))
     except (OSError, RuntimeError, ValueError, KeyError) as error:
         print(f"Monthly note failed ({error}). It will be tried again within a day.", file=sys.stderr)
         return
     health["month"] = month
     health.pop("failed_at", None)
     save(health_path, health)
-    print("Monthly note accepted by SNS.")
+    if not cfg.dry_run:
+        print("Monthly note accepted by SNS.")
 
 
 def send_stopped(cfg, ctx, emails, emails_path):
-    """Send one 'stopped' email per stop. Failures never block the stop. True when it counts a new stop."""
+    """Make one 'stopped' email attempt per stop. Failures never block the stop."""
     if emails.get("stopped_sent") or not cfg.topic:
-        return False
+        return
+    emails["stopped_sent"] = True
+    record(emails_path, emails)
     import datetime
     now_text = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M UTC on %d %b %Y")
     try:
-        publish(ctx, cfg.topic, *stopped_email(cfg, ctx, now_text))
-        print("Stopped email accepted by SNS.")
-    except (OSError, RuntimeError) as error:
+        notify(cfg, ctx, *stopped_email(cfg, ctx, now_text))
+        if not cfg.dry_run:
+            print("Stopped email accepted by SNS.")
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
         print(f"Stopped email failed ({error}). The stop was still requested.", file=sys.stderr)
-    emails["stopped_sent"] = True
-    record(emails_path, emails)
-    return True
 
 
 def watch(cfg, state_path, health_path=None):
@@ -831,25 +931,30 @@ def watch(cfg, state_path, health_path=None):
         print(f"Monthly note skipped ({error}).", file=sys.stderr)
 
     cpu_path = state_path.with_name("watch.json")
-    watched = (lambda: watch_busy(cfg, cpu_path)) if cfg.watch else None
+    before = load(state_path)
+    first_busy = []
 
-    def activity():
+    def activity(scheduled):
+        watched = (lambda: watch_busy(cfg, cpu_path, scheduled=scheduled,
+                                      first_busy=first_busy)) if cfg.watch else None
         try:
-            return busy_reason(cfg.probe, watched=watched, lock_hours=cfg.watch_max)
+            return busy_reason(cfg.probe, watched=watched, lock_hours=cfg.watch_max, last_tick=before.get("last"))
         except (OSError, subprocess.SubprocessError, RuntimeError):
-            record(state_path, {})
+            record(state_path, stop_marker(before))
             raise
 
-    busy = activity()
+    def reset_idle():
+        emails = load(emails_path)
+        if "stopped_sent" in emails:
+            del emails["stopped_sent"]
+            record(emails_path, emails)
+        record(state_path, {})
+
+    busy = activity(scheduled=True)
     now = time.monotonic()
-    before = load(state_path)
     state = advance(before, now, busy)
     if busy:
-        if before.get("stop_requested") is not None:   # a stop was requested but you are back: allow a new "stopped" email
-            emails = load(emails_path)
-            emails.pop("stopped_sent", None)
-            record(emails_path, emails)
-        record(state_path, state)
+        reset_idle()
         print(f"Busy ({busy}). Idle clock reset.")
         return
 
@@ -863,8 +968,9 @@ def watch(cfg, state_path, health_path=None):
         context_error = None
         if cfg.topic:
             try:
-                ctx = instance_context()
-            except (OSError, RuntimeError) as error:
+                topic_region(cfg.topic)
+                ctx = watch_context(cfg)
+            except (OSError, RuntimeError, ValueError, KeyError) as error:
                 context_error = error
         send_warning(cfg, ctx, state, emails, emails_path, state_path, context_error)
         state["warned"] = time.monotonic()
@@ -875,22 +981,36 @@ def watch(cfg, state_path, health_path=None):
             or now - state["warned"] < cfg.stop - cfg.warn
             or (requested is not None and now - requested < STOP_RETRY_SECONDS)):
         return
+    if first_busy:
+        print(f"Possible work ({first_busy[0]}). Waiting for the next scheduled check.")
+        return
     if ctx is None:
-        ctx = instance_context()
-    busy = activity()
+        ctx = watch_context(cfg)
+    busy = activity(scheduled=False)
     if busy:
-        record(state_path, {})
+        reset_idle()
         print(f"Busy ({busy}) on final check. Idle clock reset.")
         return
-    stop_instance(ctx)
-    print("Requested EC2 StopInstances.")
-    if send_stopped(cfg, ctx, load(emails_path), emails_path):
+    if first_busy:
+        print(f"Possible work ({first_busy[0]}) on final check. Waiting for the next scheduled check.")
+        return
+
+    if cfg.dry_run:
+        print("DRY RUN: Would request EC2 StopInstances.")
+    else:
+        stop_instance(ctx)
+        print("Requested EC2 StopInstances.")
+    state["stop_requested"] = now
+    record(state_path, state)
+    if requested is None:
         try:
             count_stop(health_path)
         except Exception as error:   # only a count for the monthly note: never worth failing the tick
             print(f"Stop count skipped ({error}).", file=sys.stderr)
-    state["stop_requested"] = now
-    record(state_path, state)
+    try:
+        send_stopped(cfg, ctx, load(emails_path), emails_path)
+    except OSError as error:
+        print(f"Stopped email skipped ({error}).", file=sys.stderr)
 
 
 def check(cfg, expect_session=False, test_email=False):
@@ -905,10 +1025,19 @@ def check(cfg, expect_session=False, test_email=False):
         print(f"FAIL  {text}")
 
     print(f"Warn after {cfg.warn // 60} min, stop after {cfg.stop // 60} min.")
+    valid_topic = True
+    if cfg.topic:
+        try:
+            topic_region(cfg.topic)
+        except ValueError as error:
+            fail(str(error))
+            valid_topic = False
     try:
         sessions = remote_sessions()
         ok(f"Login session check works ({sessions} remote session(s) now)")
-        if expect_session and not sessions:
+        if expect_session and not sessions and ssh_session():
+            ok("An authenticated OpenSSH connection is visible without logind")
+        elif expect_session and not sessions:
             fail("Your current login was not seen as a session, so the timer could stop the instance "
                  "while you are connected. On Debian and Ubuntu run: sudo apt install libpam-systemd. "
                  "sshd also needs UsePAM yes. Then log in again and re-run this.")
@@ -982,7 +1111,7 @@ def check(cfg, expect_session=False, test_email=False):
             fail(f"Could not reach the EC2 API: {error}")
         if not cfg.topic:
             print("NOTE  No SNS topic set. The instance will stop without emails.")
-        elif test_email:
+        elif test_email and valid_topic:
             try:
                 publish(ctx, cfg.topic, f"EC2 {label(cfg, ctx)}: idle stop is set up",
                         f"Hello,\n\nIdle stop is now set up on {label(cfg, ctx)} in "
@@ -998,7 +1127,7 @@ def check(cfg, expect_session=False, test_email=False):
                 ok("Test email accepted by SNS. Confirm the subscription email if you have not.")
             except (OSError, RuntimeError) as error:
                 fail(f"SNS publish failed: {error}")
-        else:
+        elif valid_topic:
             ok("SNS topic set. Add --test-email to send a test message.")
         if cfg.topic and not cfg.wake_url:
             print("NOTE  No wake page link set. Add --wake-url to include it in the stopped email.")
@@ -1018,12 +1147,37 @@ def main(argv=None):
                         help="with --check, fail unless a remote login session is detected")
     parser.add_argument("--test-email", action="store_true",
                         help="with --check, send a test message to SNS_TOPIC_ARN")
+    parser.add_argument("--dry-run", metavar="DIRECTORY", type=Path,
+                        help="simulate a timer tick in a separate state directory without AWS calls")
+    parser.add_argument("--validate-topic", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    cfg = load_config(os.environ)
+    if args.validate_topic is not None:
+        if args.validate_topic:
+            try:
+                topic_region(args.validate_topic)
+            except ValueError as error:
+                parser.error(str(error))
+        return 0
+    if args.dry_run and (args.check or args.expect_session or args.test_email):
+        parser.error("--dry-run cannot be combined with setup checks or test email")
+
+    cfg = load_config(os.environ, allow_invalid_topic=True)
     if args.check or args.test_email:
         return check(cfg, args.expect_session, args.test_email)
-    watch(cfg, Path(os.environ.get("RUNTIME_DIRECTORY", "/run/ec2-idle")) / "state.json",
-          Path(os.environ.get("STATE_DIRECTORY", "/var/lib/ec2-idle")) / "health.json")
+
+    runtime = Path(os.environ.get("RUNTIME_DIRECTORY", "/run/ec2-idle"))
+    persistent = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/ec2-idle"))
+    if args.dry_run:
+        dry_run_dir = args.dry_run.resolve()
+        live_dirs = {runtime.resolve(), persistent.resolve(),
+                     Path("/run/ec2-idle").resolve(), Path("/var/lib/ec2-idle").resolve()}
+        if dry_run_dir in live_dirs:
+            parser.error("--dry-run requires a separate state directory")
+        dry_run_dir.mkdir(mode=0o700, exist_ok=True)
+        runtime = persistent = dry_run_dir
+        cfg.dry_run = True
+        print(f"DRY RUN: Using state in {dry_run_dir}.")
+    watch(cfg, runtime / "state.json", persistent / "health.json")
     return 0
 
 

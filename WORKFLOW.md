@@ -88,7 +88,7 @@ stateDiagram-v2
 
 | Keeps it on ✅ | Doesn't keep it on ❌ |
 |---|---|
-| A logged-in SSH connection, including VS Code and Cursor | Random internet traffic hitting the SSH port, which never logs in |
+| An authenticated SSH connection, including VS Code, Cursor, and SSH tunnels | SSH handshakes and failed authentication |
 | EC2 Instance Connect and Session Manager sessions | An editor window you already closed |
 | A program holding an idle lock (`systemd-inhibit --what=idle`) | The `sleep` and `shutdown` locks that system services hold all the time |
 | Builds, busy AI agents and training runs, if you turned on `--watch` | Web apps used without an SSH login |
@@ -97,7 +97,7 @@ stateDiagram-v2
 | | A build, training run or idle lock older than 12 hours |
 | | A service that is merely installed, enabled or running, unless a check reports it as busy |
 
-The timer logs the first blocker it finds. It checks remote login sessions, Session Manager, idle locks, watched jobs, then the custom probe. The probe returns 0 for busy, 1 for idle, and another exit status for an error. An enabled or running service keeps the instance on only if a configured check reports it as busy.
+The timer logs the first activity it finds. It checks remote login sessions and authenticated OpenSSH workers, then looks for successful SSH logins recorded by the system journal since the previous idle check. This lets a brief login reset the clock even if it closes between ticks. The remaining checks cover Session Manager, idle locks, watched jobs, and the custom probe. The probe returns 0 for busy, 1 for idle, and another exit status for an error.
 
 The ready-made check (`--watch`) reads the process list from `/proc`, so it starts no other program and needs nothing installed. It only lists commands that finish (`npm run build` yes, `npm start` no) and skips zombie and stopped processes. A newly started agent counts once, and after that only while its processor time grows between two checks, and the timer never counts itself or its installer. It is best effort, so use your own probe for anything it doesn't recognise.
 
@@ -111,7 +111,7 @@ The timer is built to be invisible, even on the smallest instance or one that's 
 
 | What | How |
 |---|---|
-| **Almost no work most minutes** | A normal check starts no other programs. It reads login sessions through systemd's own library and Session Manager sessions from `/proc`, then exits. (The ready-made long-job check, if you turn it on, reads `/proc` once a minute. Your own probe, if you add one, runs once a minute.) |
+| **Small, local checks** | The timer reads login sessions through systemd and checks OpenSSH and Session Manager processes through `/proc`. During an idle countdown, a bounded journal query catches SSH logins between checks. |
 | **Network code only when needed** | The AWS signing and HTTPS code loads only when an email or a stop is due. |
 | **Fast start** | Python runs with `-I -S` (isolated, without site packages). |
 | **Low priority** | It runs at `Nice=10` with `CPUWeight=20` and low IO priority, so your workloads always come first. |

@@ -26,7 +26,7 @@ FOREIGN_FLAGS = {
     "--remote",               # aws login
     "--list", "--what", "--who", "--why", "--mode",   # systemd-inhibit
 }
-REMOVED_FLAGS = ("--proxy", "--port %p", "--key-file", "--dry-run", "--include-plan")
+REMOVED_FLAGS = ("--proxy", "--port %p", "--key-file", "--include-plan")
 REMOVED_WORDS = (
     "wake key", "Wake key", "WakeKeySha256", "WakeDryRun", "WakeMaxConcurrency", "ScheduleTimezone",
     "BackupAlarmAction", "BackupAlarmCpuPercent", "verify_guest", "IDLE_MODE", "Practice wake",

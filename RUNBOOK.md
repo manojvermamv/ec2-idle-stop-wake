@@ -61,8 +61,8 @@ progress:
 ```
 
 When `ready: yes` appears, run the `ssh:` line to connect.
-- **`ready: no`:** run the command again in a few seconds.
-- **The instance was stopping:** the command waits for it to finish stopping, then starts it.
+- **`ready: no` after AWS accepted the start:** check status in a few seconds. If it returns to `stopped`, check what happened before asking it to start again.
+- **The instance was already stopping:** the wake command can wait for it to finish and then request the first start. If the wait ends while it is still stopping, retry wake after it stops.
 
 <details>
 <summary>More options (for scripts and power users)</summary>
@@ -82,7 +82,7 @@ When `ready: yes` appears, run the `ssh:` line to connect.
 | `409` | The instance state prevents the requested action. Check the response message. |
 | `403` | Wrong PIN |
 | `429` | Too many wrong PINs. The page is locked for 15 minutes. |
-| `502` | AWS rejected the stop request. Check the EC2 console. |
+| `502` | The EC2 request could not be completed. Check the EC2 console. |
 | `503` | The wrong-tries counter is unavailable. Use the EC2 console. |
 | `405` | Wrong HTTP method. Use GET for the page or POST for the API. |
 | `400` | Bad request |
@@ -103,6 +103,8 @@ Send `GET` with `Accept: application/json` to the wake URL to discover the API. 
 | Stop | `{"pin":"<PIN>","action":"stop","confirm":true}` | Requests a graceful shutdown. Use only when the user requests a stop. A `202` means the instance is stopping. Check status again to confirm it has stopped. |
 
 `ready` means EC2 is running and has an address. `uptimeSeconds` is whole seconds since Linux boot, or `null` if a fresh reading is unavailable. On a `429`, honor `retryAfterSeconds` before retrying.
+
+When a wake reply has `startAccepted: true`, follow it with `status` requests. Use `"uptime": false` on status requests to skip the guest uptime lookup while waiting for SSH. A later `stopped` state ends that wake attempt. Send a new wake only if you intend to start the instance again.
 
 ```python
 import json, os, urllib.request
@@ -190,7 +192,9 @@ If the last command says `python3: not found`, use the Python named on the `Exec
 
 ### ⛔ It stopped while I was working
 
-Only logged-in connections count as activity. Web apps you use without an SSH login, and jobs your long-job check doesn't cover, don't count. Turn on the ready-made check (`bash install_guest.sh --watch`) or add your own [long-job check](SETUP.md#step-4-install-the-idle-timer-on-the-instance) for them. The ready-made one is best effort: an agent waiting quietly for a slow reply can look idle, and a job started more than 12 hours ago is ignored.
+An open authenticated SSH connection keeps the guest busy. The timer also checks the system journal for successful OpenSSH logins that closed between timer runs. While connected, look for `Busy (remote login session)` or `Busy (authenticated SSH connection)` in the service log. After a short login closes, look for `Busy (SSH login since previous check)`.
+
+For web apps or background jobs without an SSH session, turn on the ready-made check (`bash install_guest.sh --watch`) or add your own [long-job check](SETUP.md#step-4-install-the-idle-timer-on-the-instance). The ready-made check can miss an agent waiting quietly for a slow reply, and ignores builds and training older than the configured age limit.
 
 ### ✉️ No warning or stopped email
 

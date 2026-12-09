@@ -137,7 +137,7 @@ aws freetier get-account-plan-state --region us-east-1       # Free or Paid plan
 | Instance Connect route | `ec2:DescribeManagedPrefixLists` (name `com.amazonaws.<REGION>.ec2-instance-connect`) and `ec2:DescribeInstanceConnectEndpoints` |
 | Windows and Mac | `Platform` = `windows` in `ec2:DescribeInstances`, or an instance type starting with `mac`, means `UNSUPPORTED` |
 | Can it stop and start? | `ec2:DescribeInstanceAttribute` (`disableApiStop` must be false), `ec2:DescribeTags` (a tag `aws:autoscaling:groupName` means `UNSUPPORTED`), `ec2:DescribeInstanceTypes` (`InstanceStorageSupported` means local disks lose their data on every stop) |
-| Disk encryption | `ec2:DescribeVolumes` plus `kms:DescribeKey`. A `CUSTOMER` key means set `EbsKmsKeyArn`. |
+| Disk encryption | `ec2:DescribeVolumes` plus `kms:DescribeKey`. Check every attached volume. Use the distinct customer-managed key ARNs in the instance's Region. |
 | Existing stack | `cloudformation:DescribeStacks` |
 | Plan, G2 only | `freetier:GetAccountPlanState` |
 
@@ -152,7 +152,7 @@ aws freetier get-account-plan-state --region us-east-1       # Free or Paid plan
 | `KEEP` | Keep it as is, for example an Elastic IP that's already attached. Skip SETUP Step 3b. |
 | `NOTE` | Show it in the plan, for example "your existing role `<ROLE>` will get the stack's policy added". |
 | `FIX` | Explain the fix. Making the change itself needs G4. |
-| `SET` | From your own API check of the disk's encryption key (`discover.sh` doesn't print it). Use the value, for example `EbsKmsKeyArn`. |
+| `SET` | From your own API check of the disk's encryption key (`discover.sh` doesn't print it). Set `EbsKmsKeyArn` for one key or `EbsKmsKeyArns` for a comma-separated list. Keep any existing legacy value during an update. |
 | `RECOMMEND` | Mention it once. Don't change security groups unless asked. |
 | Stack already exists | Ask: update it, or use a new stack name? |
 

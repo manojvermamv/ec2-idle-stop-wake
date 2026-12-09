@@ -6,6 +6,7 @@ import json
 import os
 import time
 import urllib.parse
+import uuid
 
 import boto3
 from botocore.config import Config
@@ -47,8 +48,8 @@ API = {
     "request": {"method": "POST", "contentType": "application/json", "required": ["pin"],
                 "defaultAction": "status"},
     "actions": {
-        "status": {"response": INSTANCE_FIELDS + ["uptimeSeconds"]},
-        "wake": {"optional": {"wait": "0 to 150 seconds"}, "response": INSTANCE_FIELDS + ["progress", "message"]},
+        "status": {"optional": {"uptime": "false to skip guest uptime"}, "response": INSTANCE_FIELDS + ["uptimeSeconds"]},
+        "wake": {"optional": {"wait": "0 to 150 seconds"}, "response": INSTANCE_FIELDS + ["startAccepted", "progress", "message"]},
         "stop": {"required": {"confirm": True}, "response": ["state", "ready", "message"]},
     },
     "errors": ["error", "retryAfterSeconds"],
@@ -254,24 +255,24 @@ function show(data, failed = false, waking = false) {
   }
 }
 
-async function call(action) {
+async function call(action, waking) {
   const pin = $("pin").value.trim();
   try {
     if ($("remember").checked) localStorage.setItem("wakePin", pin); else localStorage.removeItem("wakePin");
   } catch (e) {}
   const response = await fetch(location.pathname, {
     method: "POST", headers: { "content-type": "application/json", "accept": "application/json" },
-    body: JSON.stringify({ action, pin, wait: 0, ...(action === "stop" ? { confirm: true } : {}) }),
+    body: JSON.stringify({ action, pin, wait: 0, uptime: !waking, ...(action === "stop" ? { confirm: true } : {}) }),
   });
   let data = {};
   try { data = await response.json(); } catch (e) { data = { error: "Unexpected response" }; }
   // Wake and stop can return 409 along with an instance state during a transition.
   const failed = (!response.ok && response.status !== 409) || typeof data.state !== "string";
-  show(data, failed, action === "wake");
+  show(data, failed, waking);
   return failed ? null : data;
 }
 
-async function run(action, attempt = 0) {
+async function run(action, attempt = 0, waking = action === "wake") {
   clearTimeout(timer);
   if (!$("pin").value.trim()) {
     $("pin").value = "";
@@ -289,12 +290,16 @@ async function run(action, attempt = 0) {
   }
   $("wake").disabled = $("status").disabled = true;
   try {
-    const data = await call(action);
-    if (data && action === "wake" && !data.ready && attempt < 60
-        && data.state !== "terminated" && data.state !== "shutting-down") {
-      timer = setTimeout(() => run("wake", attempt + 1), 5000);
-    } else if (data && data.ready && action === "wake") {
+    const data = await call(action, waking);
+    if (!data || !waking) return;
+    const next = data.startAccepted === true ? "status" : action;
+    if (next === "status" && ["stopping", "stopped"].includes(data.state)) {
+      $("detail").textContent = data.message || "Wake ended before the instance was ready.";
+      $("detail").hidden = false;
+    } else if (data.ready) {
       note("Ready");
+    } else if (attempt < 60 && !["terminated", "shutting-down"].includes(data.state)) {
+      timer = setTimeout(() => run(next, attempt + 1, true), 5000);
     }
   } catch (e) {
     show({ error: "Network error. Try again." }, true);
@@ -441,61 +446,71 @@ def lock_settings():
 
 
 def check_lock():
-    """Return (seconds left on a lock, wrong tries so far). Raises if the store fails."""
+    table = os.environ.get("LOCK_TABLE")
+    if not table:
+        return {}
+    return ddb.get_item(TableName=table, Key=LOCK_KEY, ConsistentRead=True).get("Item", {})
+
+
+def lock_number(item, key):
+    return int(item.get(key, {}).get("N", "0"))
+
+
+def retry_after(item, now):
+    return max(0, lock_number(item, "until") - now)
+
+
+def revision_check(item):
+    names = {"#v": "revision"}
+    values = {}
+    condition = "attribute_not_exists(#v)"
+    if "revision" in item:
+        condition = "#v = :previous"
+        values[":previous"] = item["revision"]
+    return condition, names, values
+
+
+def record_failure(item):
     table = os.environ.get("LOCK_TABLE")
     if not table:
         return 0, 0
-    item = ddb.get_item(TableName=table, Key=LOCK_KEY, ConsistentRead=True).get("Item", {})
-    until = int(item.get("until", {}).get("N", "0"))
-    fails = int(item.get("fails", {}).get("N", "0"))
-    return max(0, until - int(time.time())), fails
+    tries, seconds = lock_settings()
+    for _ in range(12):
+        now = int(time.time())
+        locked = retry_after(item, now)
+        if locked:
+            return locked, 0
+        since = lock_number(item, "since")
+        fails = lock_number(item, "fails") if now - since < seconds else 0
+        until = now + seconds if fails + 1 >= tries else 0
+        condition, names, values = revision_check(item)
+        fields = {"fails": fails + 1, "since": since if fails else now,
+                  "until": until, "expires": (until or now) + 86400}
+        updated = {**LOCK_KEY, **{key: {"N": str(value)} for key, value in fields.items()},
+                   "revision": {"S": uuid.uuid4().hex}}
+        options = {"ExpressionAttributeValues": values} if values else {}
+        try:
+            ddb.put_item(TableName=table, Item=updated, ConditionExpression=condition,
+                         ExpressionAttributeNames=names, **options)
+            return retry_after(updated, now), tries - fails - 1
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            item = check_lock()
+    raise RuntimeError("PIN counter update contention")
 
 
-def count_attempt():
-    """Count one PIN attempt BEFORE it is checked, atomically. Return how many have been used in this window.
-
-    Counting first means a burst of parallel guesses cannot all slip past the lock: at most the allowed
-    number of them ever reach the comparison. Raises if the store fails (the caller then refuses)."""
-    table = os.environ.get("LOCK_TABLE")
-    if not table:
-        return 0
-    _, seconds = lock_settings()
-    now = int(time.time())
-    try:   # an expired window is restarted by ONE request: the condition lets only the first of a burst do it
-        ddb.update_item(
-            TableName=table, Key=LOCK_KEY,
-            UpdateExpression="SET #f = :one, #s = :now, #e = :exp",
-            ConditionExpression="attribute_exists(#s) AND #s < :cutoff",
-            ExpressionAttributeNames={"#f": "fails", "#s": "since", "#e": "expires"},
-            ExpressionAttributeValues={":one": {"N": "1"}, ":now": {"N": str(now)},
-                                       ":exp": {"N": str(now + 86400)}, ":cutoff": {"N": str(now - seconds)}})
-        return 1
+def clear_failures(item):
+    condition, names, values = revision_check(item)
+    options = {"ExpressionAttributeValues": values} if values else {}
+    try:
+        ddb.delete_item(TableName=os.environ["LOCK_TABLE"], Key=LOCK_KEY,
+                        ConditionExpression=condition, ExpressionAttributeNames=names, **options)
+        return True
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
             raise
-    attrs = ddb.update_item(
-        TableName=table, Key=LOCK_KEY, ReturnValues="ALL_NEW",
-        UpdateExpression="ADD #f :one SET #s = if_not_exists(#s, :now), #e = :exp",
-        ExpressionAttributeNames={"#f": "fails", "#s": "since", "#e": "expires"},
-        ExpressionAttributeValues={":one": {"N": "1"}, ":now": {"N": str(now)}, ":exp": {"N": str(now + 86400)}},
-    )["Attributes"]
-    return int(attrs["fails"]["N"])
-
-
-def set_lock():
-    """Lock the page for the lock time. Return the seconds."""
-    _, seconds = lock_settings()
-    now = int(time.time())
-    ddb.update_item(
-        TableName=os.environ["LOCK_TABLE"], Key=LOCK_KEY,
-        UpdateExpression="SET #u = :until, #e = :exp",   # the count stays, so late parallel guesses are still refused
-        ExpressionAttributeNames={"#u": "until", "#e": "expires"},
-        ExpressionAttributeValues={":until": {"N": str(now + seconds)}, ":exp": {"N": str(now + seconds + 86400)}})
-    return seconds
-
-
-def clear_failures():
-    ddb.delete_item(TableName=os.environ["LOCK_TABLE"], Key=LOCK_KEY)
+        return False
 
 
 def locked_reply(seconds, text):
@@ -570,7 +585,8 @@ def summary(instance, state):
 def wake(instance_id, budget):
     """Start the instance if needed and wait up to budget seconds until it is ready."""
     began = time.monotonic()
-    progress, last, started = [], None, False
+    progress, last, accepted = [], None, False
+    stopped_checks = 0
 
     def note(event):
         progress.append({"seconds": int(time.monotonic() - began), "event": event})
@@ -581,29 +597,33 @@ def wake(instance_id, budget):
         if state != last:
             note(state)
             last = state
-        if state == "stopped" and not started:
+        if state == "stopped" and not accepted:
             try:
                 result = ec2.start_instances(InstanceIds=[instance_id])
-                started = True
+                accepted = True
                 state = last = result["StartingInstances"][0]["CurrentState"]["Name"]
                 note(f"start requested, now {state}")
             except ClientError as error:
                 if error.response["Error"]["Code"] != "IncorrectInstanceState":
                     raise
                 note("state changed during start, retrying")
+        accepted = accepted or state in {"pending", "running"}
+        stopped_checks = stopped_checks + 1 if accepted and state == "stopped" else 0
         data = summary(instance, state)
-        if data["ready"] or state in ENDED:
+        if data["ready"] or state in ENDED or (accepted and state == "stopping") or stopped_checks >= 2:
             break
         if time.monotonic() - began + POLL_SECONDS > budget:
             break
         time.sleep(POLL_SECONDS)
     if data["ready"]:
         note("ready")
+    elif accepted and state in {"stopped", "stopping"}:
+        data["message"] = "The instance did not stay up. Check its status before trying Wake again."
     elif state == "stopping":
-        data["message"] = "The instance is still stopping. It will start once stopped; retry."
+        data["message"] = "The instance is still stopping. Retry Wake after it stops."
     elif state not in ENDED:
         data["message"] = "Starting. This usually takes under a minute."
-    return {**data, "progress": progress}
+    return {**data, "startAccepted": accepted, "progress": progress}
 
 
 def stop(instance_id, text):
@@ -644,64 +664,59 @@ def lambda_handler(event, context):
         return reply(400, {"error": "Send a JSON or form body"})
     text = wants_text(fields, headers)
     try:
-        locked, _ = check_lock()
-    except Exception as error:  # fail closed: without the counter, nobody may guess
-        print(f"Lock check failed: {error}")
+        item = check_lock()
+        locked = retry_after(item, int(time.time()))
+        if locked:
+            return locked_reply(locked, text)
+        if not pin_matches(fields["pin"]):
+            locked, remaining = record_failure(item)
+            if locked:
+                return locked_reply(locked, text)
+            message = "Wrong PIN"
+            if os.environ.get("LOCK_TABLE"):
+                message += f". {plural(remaining, 'try')} left before a {lock_settings()[1] // 60}-minute lock."
+            return reply(403, {"error": message}, text)
+        if item and not clear_failures(item):
+            locked = retry_after(check_lock(), int(time.time()))
+            if locked:
+                return locked_reply(locked, text)
+    except Exception as error:
+        print(f"PIN counter unavailable ({type(error).__name__})")
         return reply(503, {"error": "Temporarily unavailable. Start the instance from the EC2 console."}, text)
-    if locked:
-        print("Rejected request: page is locked after wrong PINs")
-        return locked_reply(locked, text)
-    tries = lock_settings()[0]
-    try:
-        used = count_attempt()   # counted first, so parallel guesses cannot all get through
-        if used > tries:
-            print("Rejected request: too many tries in this window")
-            return locked_reply(set_lock(), text)
-    except Exception as error:  # fail closed: if tries cannot be counted, nobody may guess
-        print(f"Could not count the PIN try: {error}")
-        return reply(503, {"error": "Temporarily unavailable. Start the instance from the EC2 console."}, text)
-    if not pin_matches(fields["pin"]):
-        print("Rejected request: wrong PIN")
-        if used and used >= tries:
-            try:
-                return locked_reply(set_lock(), text)
-            except Exception as error:
-                print(f"Could not lock the page: {error}")
-        message = "Wrong PIN"
-        if used:
-            message += f". {plural(tries - used, 'try')} left before a {lock_settings()[1] // 60}-minute lock."
-        return reply(403, {"error": message}, text)
-    if used:
-        try:
-            clear_failures()
-        except Exception as error:
-            print(f"Could not reset the wrong PIN count: {error}")
     action = str(fields.get("action", "status")).lower()
     if action not in {"status", "wake", "stop"}:
         return reply(400, {"error": "action must be status, wake or stop"}, text)
+    try:
+        return ec2_action(action, fields, text, context)
+    except (ClientError, BotoCoreError, LookupError) as error:
+        code = error.response.get("Error", {}).get("Code") if isinstance(error, ClientError) else type(error).__name__
+        print(f"EC2 {action} failed ({code})")
+        return reply(502, {"error": "Could not complete the EC2 request. Check the instance in the EC2 console."}, text)
+
+
+def ec2_action(action, fields, text, context):
     instance_id = os.environ["INSTANCE_ID"]
     if action == "stop":
         if fields.get("confirm") is not True:
             return reply(400, {"error": "Confirm the stop with a JSON field named confirm set to true."}, text)
         return stop(instance_id, text)
-    try:
-        budget = wait_seconds(fields, text, action, context)
-    except (ValueError, OverflowError):
-        return reply(400, {"error": "wait must be a number of seconds"}, text)
-
     if action == "status":
         instance = describe(instance_id)
         data = summary(instance, instance["State"]["Name"])
-        if data["state"] == "running":
+        if data["state"] == "running" and fields.get("uptime") is not False:
             data["uptimeSeconds"] = guest_uptime(instance_id)
         print(f"status: {data['state']}")
         return reply(200, data, text)
 
+    try:
+        budget = wait_seconds(fields, text, action, context)
+    except (TypeError, ValueError, OverflowError):
+        return reply(400, {"error": "wait must be a number of seconds"}, text)
     data = wake(instance_id, budget)
     print(f"wake: {data['state']} ready={data['ready']} after {data['progress'][-1]['seconds']}s")
     if data["ready"]:
         status = 200
-    elif data["state"] in ENDED or data["state"] == "stopping":
+    elif data["state"] in ENDED or data["state"] == "stopping" or (data["startAccepted"] and data["state"] == "stopped"):
         status = 409
     else:
         status = 202

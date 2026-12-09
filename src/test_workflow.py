@@ -58,7 +58,7 @@ class IdleTests(Case):
         folder = self.enter(tempfile.TemporaryDirectory())
         self.state = Path(folder, "state.json")
         self.env = {"WARN_MINUTES": "1", "STOP_MINUTES": "2",
-                    "WORK_PROBE": "", "SNS_TOPIC_ARN": "arn:aws:sns:test-region:1:topic",
+                    "WORK_PROBE": "", "SNS_TOPIC_ARN": "arn:aws:sns:test-region:123456789012:topic",
                     "WAKE_PAGE_URL": "https://wake.example/", "INSTANCE_NAME": "dev-box",
                     "MONTHLY_EMAIL": "off"}
         self.activity = self.enter(patch.object(ec2_idle, "busy_reason", return_value=None))
@@ -269,6 +269,61 @@ class IdleTests(Case):
 
 
 class ActivityTests(Case):
+    def test_authenticated_openssh_tunnel_keeps_instance_busy_without_logind(self):
+        with tempfile.TemporaryDirectory() as proc:
+            process = Path(proc, "123")
+            process.mkdir()
+            (process / "comm").write_bytes(b"sshd\n")
+            # Use a fixture for the executable ownership check as CI may run unprivileged.
+            (process / "exe").symlink_to("/usr/sbin/sshd")
+            real_stat = os.stat
+
+            def stat(path, *args, **kwargs):
+                if str(path) == str(process / "exe"):
+                    return SimpleNamespace(st_uid=0, st_mode=0o755)
+                return real_stat(path, *args, **kwargs)
+
+            with patch.object(ec2_idle, "PROC_ROOT", proc), \
+                    patch.object(ec2_idle.os, "stat", side_effect=stat), \
+                    patch.object(ec2_idle, "remote_sessions", return_value=0), \
+                    patch.object(ec2_idle, "ssm_session", return_value=False):
+                (process / "cmdline").write_bytes(b"sshd: alice [net]\0")
+                self.assertIsNone(ec2_idle.busy_reason(""))
+                (process / "cmdline").write_bytes(b"sshd: alice\0")
+                self.assertEqual(ec2_idle.busy_reason(""), "authenticated SSH connection")
+
+    def test_short_key_login_during_idle_period_resets_stop_deadline(self):
+        accepted = {"_EXE": "/usr/sbin/sshd", "_UID": "0", "__MONOTONIC_TIMESTAMP": "3690000000",
+                    "MESSAGE": "Accepted publickey for alice from 192.0.2.10 port 40000 ssh2"}
+        result = completed(0, json.dumps(accepted))
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder, "state.json")
+            ec2_idle.record(state, {"since": 1000, "last": 3640, "warned": 2800})
+            cfg = ec2_idle.load_config({})
+            with patch.object(ec2_idle, "remote_sessions", return_value=0), \
+                    patch.object(ec2_idle, "ssh_session", return_value=False), \
+                    patch.object(ec2_idle, "ssm_session", return_value=False), \
+                    patch.object(ec2_idle.time, "monotonic", return_value=3700), \
+                    patch.object(ec2_idle, "instance_context", return_value={}), \
+                    patch.object(ec2_idle, "stop_instance") as stop, \
+                    patch.object(ec2_idle, "run", return_value=result):
+                ec2_idle.watch(cfg, state)
+                stop.assert_not_called()
+                self.assertEqual(ec2_idle.load(state), {})
+
+    def test_ssh_journal_ignores_old_logins_failed_authentication_and_other_programs(self):
+        entry = {"_EXE": "/usr/sbin/sshd", "_UID": "0", "__MONOTONIC_TIMESTAMP": "3690000000",
+                 "MESSAGE": "Accepted publickey for alice from 192.0.2.10 port 40000 ssh2"}
+        records = [
+            dict(entry, __MONOTONIC_TIMESTAMP="3640000000"),
+            dict(entry, MESSAGE="Failed publickey for alice from 192.0.2.10 port 40000 ssh2"),
+            dict(entry, _EXE="/usr/bin/logger"),
+            dict(entry, _UID="1000"),
+        ]
+        with patch.object(ec2_idle.time, "monotonic", return_value=3700), \
+                patch.object(ec2_idle, "run", return_value=completed(0, "\n".join(map(json.dumps, records)))):
+            self.assertFalse(ec2_idle.ssh_login_since(3640))
+
     def sessions(self, listing, details):
         def fake(*args, **kwargs):
             if args[1] == "list-sessions":
@@ -316,6 +371,7 @@ class ActivityTests(Case):
         with patch.object(ec2_idle, "remote_sessions", return_value=1):
             self.assertEqual(ec2_idle.busy_reason("/probe"), "remote login session")
         with patch.object(ec2_idle, "remote_sessions", return_value=0), \
+                patch.object(ec2_idle, "ssh_session", return_value=False), \
                 patch.object(ec2_idle, "ssm_session", return_value=True):
             self.assertEqual(ec2_idle.busy_reason(""), "Session Manager session")
         for code, expected in [(0, "workload"), (1, None), (2, RuntimeError)]:
@@ -411,6 +467,7 @@ class IdleLockTests(Case):
             output = io.StringIO()
             with self.subTest(hours=hours), \
                     patch.object(ec2_idle, "remote_sessions", return_value=0), \
+                    patch.object(ec2_idle, "ssh_login_since", return_value=False), \
                     patch.object(ec2_idle, "ssm_session", return_value=False), \
                     patch.object(ec2_idle.time, "monotonic", return_value=1000), \
                     contextlib.redirect_stdout(output):
@@ -754,7 +811,7 @@ class HealthTests(Case):
 
     NOVEMBER = calendar.timegm((2026, 11, 16, 12, 0, 0))
     DECEMBER = calendar.timegm((2026, 12, 1, 0, 1, 0))
-    TOPIC = "arn:aws:sns:test-region:1:topic"
+    TOPIC = "arn:aws:sns:test-region:123456789012:topic"
 
     def setUp(self):
         folder = self.enter(tempfile.TemporaryDirectory())
@@ -953,6 +1010,7 @@ class SigningTests(Case):
 class CheckTests(Case):
     def setUp(self):
         self.enter(contextlib.redirect_stdout(io.StringIO()))
+        self.enter(patch.object(ec2_idle, "ssh_session", return_value=False))
         self.enter(patch.object(ec2_idle, "ssm_session", return_value=False))
         self.enter(patch.object(ec2_idle, "instance_context", return_value={
             "instance_id": "i-test", "region": "test-region", "role": "test-role"}))
@@ -1035,7 +1093,9 @@ class WakeClientTests(Case):
         with patch.object(ec2_up, "call", return_value=(200, {"state": "stopped"})) as call, \
                 self.assertRaisesRegex(RuntimeError, "no-wake"):
             ec2_up.wait_for_ssh(self.args)
-        call.assert_called_once_with(self.args, "status", 0)
+        call.assert_called_once()
+        self.assertEqual(call.call_args[0], (self.args, "status", 0))
+        self.assertGreater(call.call_args[1]["timeout"], 0)
 
     def test_command_line_wiring(self):
         pin_file = Path(self.enter(tempfile.TemporaryDirectory()), "pin")
@@ -1097,37 +1157,37 @@ class FakeDynamo:
         self.item = None
         self.fail = False
         self.deleted = 0
+        self.lock = threading.Lock()
 
     def get_item(self, TableName, Key, ConsistentRead=False):
         if self.fail:
             raise RuntimeError("DynamoDB is down")
         return {"Item": dict(self.item)} if self.item else {}
 
-    def update_item(self, TableName, Key, UpdateExpression, ExpressionAttributeNames,
-                    ExpressionAttributeValues, ReturnValues="NONE", ConditionExpression=None):
+    def check_revision(self, expression, values):
+        actual = (self.item or {}).get("revision")
+        if expression == "attribute_not_exists(#v)":
+            matches = actual is None
+        else:
+            assert expression == "#v = :previous"
+            matches = actual == values[":previous"]
+        if not matches:
+            raise self.error_class("ConditionalCheckFailedException")
+
+    def put_item(self, TableName, Item, ConditionExpression, ExpressionAttributeNames,
+                 ExpressionAttributeValues=None):
         if self.fail:
             raise RuntimeError("DynamoDB is down")
-        values = {name: value["N"] for name, value in ExpressionAttributeValues.items()}
-        item = self.item = self.item or {}
-        if UpdateExpression == "SET #f = :one, #s = :now, #e = :exp":   # restart an expired window, only if still expired
-            assert ConditionExpression, "an expired window must be restarted with a condition, or a burst can all reset it"
-            if "since" not in item or int(item["since"]["N"]) >= int(values[":cutoff"]):
-                raise self.error_class("ConditionalCheckFailedException")
-            item["fails"], item["since"] = {"N": values[":one"]}, {"N": values[":now"]}
-            item["expires"] = {"N": values[":exp"]}
-        elif UpdateExpression.startswith("ADD #f"):
-            item["fails"] = {"N": str(int(item.get("fails", {"N": "0"})["N"]) + 1)}
-            item.setdefault("since", {"N": values[":now"]})
-            item["expires"] = {"N": values[":exp"]}
-        elif UpdateExpression.startswith("SET #u"):
-            item.update(until={"N": values[":until"]}, expires={"N": values[":exp"]})
-        else:
-            raise AssertionError(UpdateExpression)
-        return {"Attributes": dict(item)} if ReturnValues == "ALL_NEW" else {}
+        with self.lock:
+            self.check_revision(ConditionExpression, ExpressionAttributeValues)
+            self.item = dict(Item)
 
-    def delete_item(self, TableName, Key):
-        self.deleted += 1
-        self.item = None
+    def delete_item(self, TableName, Key, ConditionExpression, ExpressionAttributeNames,
+                    ExpressionAttributeValues=None):
+        with self.lock:
+            self.check_revision(ConditionExpression, ExpressionAttributeValues)
+            self.deleted += 1
+            self.item = None
 
 
 class LambdaTests(Case):
@@ -1350,7 +1410,26 @@ class LambdaTests(Case):
             "StartingInstances": [{"CurrentState": {"Name": "pending"}}]}
         status, data = self.post({"action": "wake", "pin": self.PIN})
         self.assertEqual((status, data["state"]), (202, "pending"))
+        self.assertTrue(data["startAccepted"])
         self.ec2.start_instances.assert_called_once_with(InstanceIds=["i-test"])
+
+    def test_accepted_wake_that_returns_to_stopped_does_not_start_twice(self):
+        self.enter(patch.object(self.module.time, "sleep"))
+        self.states(("stopped", None), ("pending", None), ("stopped", None), ("stopped", None))
+        self.ec2.start_instances.return_value = {
+            "StartingInstances": [{"CurrentState": {"Name": "pending"}}]}
+        status, data = self.post({"action": "wake", "pin": self.PIN, "wait": 40})
+        self.assertEqual((status, data["state"]), (409, "stopped"))
+        self.assertTrue(data["startAccepted"])
+        self.ec2.start_instances.assert_called_once_with(InstanceIds=["i-test"])
+
+    def test_status_can_omit_guest_uptime_during_wake_polling(self):
+        self.state("running")
+        with patch.object(self.module, "guest_uptime") as uptime:
+            status, data = self.post({"action": "status", "pin": self.PIN, "uptime": False})
+        self.assertEqual(status, 200)
+        self.assertNotIn("uptimeSeconds", data)
+        uptime.assert_not_called()
 
     def test_a_running_instance_is_never_started_again(self):
         self.state("running", "192.0.2.10")
@@ -1490,6 +1569,19 @@ class LambdaTests(Case):
         self.assertEqual(status, 403)
         self.assertIn("4 tries left", data["error"])
 
+    def test_status_ignores_structured_wait_and_wake_rejects_it(self):
+        self.state("stopped")
+        self.assertEqual(self.post({"action": "status", "pin": self.PIN, "wait": {}})[0], 200)
+        self.assertEqual(self.post({"action": "wake", "pin": self.PIN, "wait": []})[0], 400)
+
+    def test_describe_error_returns_safe_response_for_each_action(self):
+        self.ec2.describe_instances.side_effect = self.error("UnauthorizedOperation")
+        for action in ("status", "wake", "stop"):
+            status, body = self.post({"action": action, "pin": self.PIN, "confirm": True})
+            self.assertEqual(status, 502)
+            self.assertIn("error", body)
+            self.assertNotIn("UnauthorizedOperation", body["error"])
+
     def test_counter_failure_fails_closed(self):
         self.lock_on()
         self.ddb.fail = True
@@ -1499,17 +1591,42 @@ class LambdaTests(Case):
         self.ec2.start_instances.assert_not_called()
 
 
-    def test_parallel_guesses_are_counted_before_they_are_compared(self):
-        # Every racer passes the lock check at the same moment, as in a burst of parallel requests.
+    def test_parallel_wrong_guesses_do_not_overwrite_newer_failures(self):
         self.lock_on()
-        self.ddb.get_item = lambda **kwargs: {}
-        compared = []
-        real = self.module.pin_matches
-        self.module.pin_matches = lambda pin: compared.append(pin) or real(pin)
-        statuses = [self.wrong()[0] for _ in range(12)]
-        self.assertEqual(len(compared), 5)
-        self.assertEqual(statuses[:4], [403] * 4)
-        self.assertTrue(all(code == 429 for code in statuses[5:]))
+        snapshot = self.module.check_lock()
+        for remaining in (4, 3, 2, 1):
+            self.assertEqual(self.module.record_failure(snapshot), (0, remaining))
+        self.assertEqual(self.module.record_failure(snapshot), (900, 0))
+        self.assertEqual(self.module.record_failure(snapshot), (900, 0))
+        self.assertEqual(self.ddb.item["fails"]["N"], "5")
+
+    def test_parallel_valid_requests_do_not_reserve_attempts(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.lock_on()
+        self.state("stopped")
+        barrier = threading.Barrier(8, timeout=10)
+        read = self.ddb.get_item
+
+        def simultaneous_read(**kwargs):
+            item = read(**kwargs)
+            barrier.wait()
+            return item
+
+        self.ddb.get_item = simultaneous_read
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            statuses = list(pool.map(lambda _: self.post({"action": "status", "pin": self.PIN})[0], range(8)))
+        self.assertEqual(statuses, [200] * 8)
+        self.assertIsNone(self.ddb.item)
+
+    def test_late_valid_request_does_not_clear_newer_pin_lock(self):
+        self.lock_on()
+        for _ in range(4):
+            self.wrong()
+        snapshot = self.module.check_lock()
+        self.assertEqual(self.wrong()[0], 429)
+        self.module.clear_failures(snapshot)
+        self.assertEqual(self.post({"action": "status", "pin": self.PIN})[0], 429)
 
     def test_an_expired_window_is_restarted_once_not_by_every_request(self):
         clock = self.lock_on()
@@ -1528,8 +1645,8 @@ class LambdaTests(Case):
 
         def broken(**kwargs):
             raise RuntimeError("write denied")
-        self.ddb.update_item = broken
-        status, _ = self.post({"action": "wake", "pin": self.PIN})
+        self.ddb.put_item = broken
+        status, _ = self.wrong()
         self.assertEqual(status, 503)
         self.ec2.start_instances.assert_not_called()
 
@@ -1594,7 +1711,7 @@ class TemplateTests(Case):
         self.assertEqual(sorted(names), sorted([
             "InstanceId", "WakePin", "SshUser", "NotificationEmail",   # Basic
             "WorkHoursStart", "WarnMinutes", "StopMinutes", "BackupAlarmHours",
-            "EnableSessionManager", "InstanceRoleName", "EbsKmsKeyArn"]))   # Advanced
+            "EnableSessionManager", "InstanceRoleName", "EbsKmsKeyArn", "EbsKmsKeyArns"]))   # Advanced
 
     def outputs(self):
         template = (HERE / "ec2-idle-stack.yaml").read_text(encoding="utf-8")
@@ -1654,8 +1771,12 @@ class TemplateTests(Case):
             block.append(line)
         embedded = textwrap.dedent("\n".join(block)).strip("\n")
         source = (HERE / "wake_ec2.py").read_text(encoding="utf-8").strip("\n")
-        self.assertEqual(embedded, source,
-                         "Run: python sync_template.py")
+        namespace = {"compile": Mock(side_effect=StopIteration)}
+        with self.assertRaises(StopIteration):
+            exec(embedded, namespace)
+        packaged_source, name, mode = namespace["compile"].call_args[0]
+        self.assertEqual((name, mode), ("wake_ec2.py", "exec"))
+        self.assertEqual(packaged_source.decode("utf-8"), source, "Run: python sync_template.py")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@
 # --no-deps    Don't install anything. By default a missing Python (and, on Debian and Ubuntu, the
 #              package that makes SSH logins visible) is installed for you.
 # --deps-only  Check, and install, the prerequisites. Print what was found and stop.
-# Topic, wake URL, name, probe, watch, --warn and --stop are kept from the previous install when left out.
+# Topic, wake URL, name, probe, watch and email timing are kept from the previous install when left out.
 # A test email is sent only on the first install, when the topic changes, or with --test-email.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
@@ -204,6 +204,10 @@ fi
 old_topic=$(previous SNS_TOPIC_ARN)
 if [[ -z $warn_given ]]; then warn=$(previous WARN_MINUTES); warn=${warn:-30}; fi
 if [[ -z $stop_given ]]; then stop=$(previous STOP_MINUTES); stop=${stop:-45}; fi
+warn_retries=$(previous WARN_RETRIES)
+warn_retries=${warn_retries:-3}
+warn_email_gap=$(previous WARN_EMAIL_GAP_MINUTES)
+warn_email_gap=${warn_email_gap:-60}
 ((set_topic)) || topic=$old_topic
 ((set_wake)) || wake_url=$(previous WAKE_PAGE_URL)
 ((set_name)) || name=$(previous INSTANCE_NAME)
@@ -221,6 +225,8 @@ valid_watch() { [[ -z $1 || $1 =~ ^(builds|agents|training)(,(builds|agents|trai
 
 [[ $warn =~ ^[0-9]+$ && $stop =~ ^[0-9]+$ ]] && ((0 < warn && warn < stop)) \
     || fail "--warn and --stop are minutes, and --warn must be less than --stop"
+[[ $warn_retries =~ ^[0-9]+$ && $warn_email_gap =~ ^[0-9]+$ ]] \
+    || fail "WARN_RETRIES and WARN_EMAIL_GAP_MINUTES in /etc/ec2-idle.conf must be whole numbers"
 if [[ -n $probe ]]; then
     [[ $probe =~ ^/[A-Za-z0-9._/+@-]+$ && -x $probe ]] \
         || fail "--probe must be the absolute path of an executable (letters, numbers and . _ / + @ - only, no spaces)"
@@ -232,8 +238,9 @@ valid_watch "$watch" \
     || fail "--watch-hours must be a whole number of hours from 1 to 720"
 watch_hours=$((10#$watch_hours))
 [[ $monthly == on || $monthly == off ]] || fail "--monthly-email must be on or off"
-if [[ -n $topic && ! $topic =~ ^arn:[a-z-]+:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]+$ ]]; then
-    fail "--topic must be an SNS topic ARN"
+if [[ -n $topic ]]; then
+    "$python" -I -S "$PWD/ec2_idle.py" --validate-topic="$topic" \
+        || fail "--topic must be an SNS topic ARN"
 fi
 if [[ -n $wake_url && ! $wake_url =~ ^https://[A-Za-z0-9./-]+$ ]]; then
     fail "--wake-url must be the https:// WakePageUrl from the stack outputs"
@@ -249,6 +256,8 @@ conf=$(mktemp)
 unit=$(mktemp)
 trap 'rm -f -- "$conf" "$unit"' EXIT
 sed -e "s|^WARN_MINUTES=.*|WARN_MINUTES=$warn|" \
+    -e "s|^WARN_RETRIES=.*|WARN_RETRIES=$warn_retries|" \
+    -e "s|^WARN_EMAIL_GAP_MINUTES=.*|WARN_EMAIL_GAP_MINUTES=$warn_email_gap|" \
     -e "s|^STOP_MINUTES=.*|STOP_MINUTES=$stop|" -e "s|^SNS_TOPIC_ARN=.*|SNS_TOPIC_ARN=$topic|" \
     -e "s|^WAKE_PAGE_URL=.*|WAKE_PAGE_URL=$wake_url|" -e "s|^INSTANCE_NAME=.*|INSTANCE_NAME=\"$name\"|" \
     -e "s|^MONTHLY_EMAIL=.*|MONTHLY_EMAIL=$monthly|" -e "s|^WATCH=.*|WATCH=$watch|" -e "s|^WATCH_MAX_HOURS=.*|WATCH_MAX_HOURS=$watch_hours|" \
@@ -332,7 +341,7 @@ root systemctl restart ec2-idle.timer
 installing=0
 echo
 echo "Installed. Warning at $warn idle minutes, stop at $stop."
-echo "Emails: one warning (at most one per hour), then one 'stopped' email${wake_url:+ with your wake page link}."
+echo "Emails: one warning (minimum $warn_email_gap minutes between warnings), then one 'stopped' email${wake_url:+ with your wake page link}."
 if [[ -n $topic && $monthly == on ]]; then
     echo "Monthly note: one short 'still working' email a month while the instance runs (turn off with --monthly-email off)."
 fi

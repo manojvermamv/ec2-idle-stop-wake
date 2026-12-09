@@ -45,10 +45,13 @@ if [[ -z $instance ]]; then
     exit 0
 fi
 
-# shellcheck disable=SC2034  # 'public' is read only to keep the other columns in place
-read -r root lifecycle ami profile public state endpoint platform itype arch < <(
+read -r root lifecycle ami profile public state endpoint platform itype arch vpc ipv6_count < <(
     ro ec2 describe-instances --instance-ids "$instance" --output text --query \
-    'Reservations[0].Instances[0].[RootDeviceType,InstanceLifecycle,ImageId,IamInstanceProfile.Arn,PublicIpAddress,State.Name,MetadataOptions.HttpEndpoint,Platform,InstanceType,Architecture]'
+    'Reservations[0].Instances[0].[
+        RootDeviceType, InstanceLifecycle, ImageId, IamInstanceProfile.Arn, PublicIpAddress,
+        State.Name, MetadataOptions.HttpEndpoint, Platform, InstanceType, Architecture,
+        VpcId, length(NetworkInterfaces[].Ipv6Addresses[] || `[]`)
+    ]'
 ) || { echo "Cannot describe $instance in $region." >&2; exit 1; }
 image=$(ro ec2 describe-images --image-ids "$ami" --query 'Images[0].Name' --output text 2>/dev/null)
 printf 'Instance %s: %s, %s (%s), image %s\n\n' "$instance" "$state" "$itype" "$arch" "${image:-unknown}"
@@ -110,36 +113,98 @@ else
 fi
 
 # 5. Elastic IP and SSH route
+eip_unknown=0
 eip=$(chk "Elastic IP" ro ec2 describe-addresses --filters "Name=instance-id,Values=$instance" \
-    --query 'Addresses[0].PublicIp' --output text)
+    --query 'Addresses[0].PublicIp' --output text) || eip_unknown=1
 [[ $eip == None ]] && eip=""
-if grep -q "Elastic IP" "$unreadable"; then echo "5. Elastic IP: UNKNOWN (could not be read)"; else echo "5. Elastic IP: ${eip:-none}"; fi
+if ((eip_unknown)); then echo "5. Elastic IP: UNKNOWN (could not be read)"; else echo "5. Elastic IP: ${eip:-none}"; fi
 [[ -n $eip ]] && note "KEEP: the instance already has Elastic IP $eip. Keep it, and don't allocate another."
-read -r -a groups < <(ro ec2 describe-instances --instance-ids "$instance" --output text \
-    --query 'Reservations[0].Instances[0].SecurityGroups[].GroupId')
+
+rules_unknown=0
+group_ids=$(chk "instance security groups" ro ec2 describe-instances --instance-ids "$instance" --output text \
+    --query 'Reservations[0].Instances[0].SecurityGroups[].GroupId') || rules_unknown=1
+read -r -a groups <<< "$group_ids"
 rules=""
-if ((${#groups[@]})); then
+if ((${#groups[@]})) && [[ ${groups[0]} != None ]]; then
     rules=$(chk "security group rules" ro ec2 describe-security-groups --group-ids "${groups[@]}" --output text --query \
-        'SecurityGroups[].IpPermissions[?IpProtocol==`-1` || (FromPort<=`22` && ToPort>=`22`)][].[join(`,`,IpRanges[].CidrIp),join(`,`,Ipv6Ranges[].CidrIpv6),join(`,`,PrefixListIds[].PrefixListId)]')
-fi
-leftover=$(chk "leftover temporary SSH rule" ro ec2 describe-security-group-rules \
-    --filters "Name=group-id,Values=${groups[*]// /,}" "Name=tag:Purpose,Values=ec2-idle-temp" \
-    --query 'length(SecurityGroupRules)' --output text)
-[[ $leftover =~ ^[1-9][0-9]*$ ]] && note "NOTE: a temporary SSH rule from this project is still open on the security group. Run: bash temp_ssh.sh close $instance"
-endpoints=$(chk "Instance Connect Endpoints" ro ec2 describe-instance-connect-endpoints --output text \
-    --query 'InstanceConnectEndpoints[?State==`create-complete`].InstanceConnectEndpointId')
-# Only CIDR ranges and prefix lists can reach the instance from outside; a rule that
-# points at another security group (or itself) cannot.
-outside=$(awk -F'\t' '{ for (i = 1; i <= 3; i++) if ($i != "" && $i != "None") { print "yes"; exit } }' <<< "$rules")
-if [[ -n $outside ]]; then route="yes (a port 22 rule for an IP range)"; elif grep -q "security group rules" "$unreadable"; then route="UNKNOWN"; else route="none"; fi
-echo "   SSH route from outside: $route   Instance Connect Endpoints: ${endpoints:-none}"
-grep -Eq '0\.0\.0\.0/0|::/0' <<< "$rules" \
-    && note "RECOMMEND: port 22 is open to the whole internet. Limit it to your IP if you can."
-if [[ -z $outside && ( -z $endpoints || $endpoints == None ) ]] && ! grep -q "security group rules" "$unreadable"; then
-    note "CHECK: no SSH route from outside. Add an inbound port 22 rule for your IP (or the EC2 Instance Connect prefix list), or create an Instance Connect Endpoint. The installer must run on the instance."
+        'SecurityGroups[].IpPermissions[?
+            IpProtocol==`"-1"` ||
+            ((IpProtocol==`"tcp"` || IpProtocol==`"6"`) && FromPort<=`22` && ToPort>=`22`)
+        ][].[
+            join(`","`, IpRanges[].CidrIp || `[]`),
+            join(`","`, Ipv6Ranges[].CidrIpv6 || `[]`),
+            join(`","`, PrefixListIds[].PrefixListId || `[]`)
+        ]') || rules_unknown=1
+    leftover=$(chk "leftover temporary SSH rule" ro ec2 describe-security-group-rules \
+        --filters "Name=group-id,Values=${groups[*]// /,}" "Name=tag:Purpose,Values=ec2-idle-temp" \
+        --query 'length(SecurityGroupRules)' --output text)
+    [[ $leftover =~ ^[1-9][0-9]*$ ]] && note "NOTE: a temporary SSH rule from this project is still open on the security group. Run: bash temp_ssh.sh close $instance"
 fi
 
-if [[ -n $eip ]]; then ip_choice="keep $eip"; else ip_choice="changing, or allocate one"; fi
+# A matching address and ingress rule identify a candidate only. Routing, network
+# ACLs, the client source address and the guest SSH server can still block access.
+read -r ipv4_rule ipv6_rule prefix_rule all_ipv4 all_ipv6 < <(
+    awk -F'\t' '{
+        for (i = 1; i <= 3; i++) if ($i != "" && $i != "None") rules[i] = 1
+        if ($1 ~ /(^|,)0\.0\.0\.0\/0(,|$)/) all4 = 1
+        if ($2 ~ /(^|,)::\/0(,|$)/) all6 = 1
+    } END { print rules[1]+0, rules[2]+0, rules[3]+0, all4+0, all6+0 }' <<< "$rules"
+)
+has_ipv4=0
+[[ ( -n $public && $public != None ) || -n $eip ]] && has_ipv4=1
+has_ipv6=0
+[[ $ipv6_count =~ ^[1-9][0-9]*$ ]] && has_ipv6=1
+if ((!has_ipv4 && !has_ipv6 && !eip_unknown)); then
+    route="no public address (no public IPv4 or assigned IPv6)"
+elif ((rules_unknown || (!has_ipv4 && eip_unknown && (ipv4_rule || !has_ipv6)))); then
+    route="UNKNOWN (an AWS read failed)"
+elif ((has_ipv4 && ipv4_rule || has_ipv6 && ipv6_rule || prefix_rule)); then
+    route="UNCONFIRMED (address and ingress rule found; verify routing and SSH from your client)"
+else
+    route="no matching inbound TCP port 22 rule"
+fi
+echo "   Public SSH: $route"
+((has_ipv4 && all_ipv4)) && note "RECOMMEND: TCP port 22 ingress allows all IPv4 sources. Limit it to your IP if you can."
+((has_ipv6 && all_ipv6)) && note "RECOMMEND: TCP port 22 ingress allows all IPv6 sources. Limit it to your IP if you can."
+
+endpoints=""
+if [[ -z $vpc || $vpc == None ]]; then
+    endpoint_status="UNKNOWN (instance VPC unavailable)"
+    echo "   Instance Connect Endpoints: $endpoint_status"
+else
+    if endpoints=$(chk "Instance Connect Endpoints" ro ec2 describe-instance-connect-endpoints --output text \
+        --filters "Name=vpc-id,Values=$vpc" "Name=state,Values=create-complete" \
+        --query 'InstanceConnectEndpoints[].InstanceConnectEndpointId'); then
+        if [[ -n $endpoints && $endpoints != None ]]; then
+            endpoint_status="${endpoints//$'\n'/ } (SSH access unconfirmed)"
+        else
+            endpoint_status="none"
+        fi
+    else
+        endpoint_status="UNKNOWN (could not be read)"
+    fi
+    echo "   Instance Connect Endpoints in $vpc: $endpoint_status"
+fi
+case "$route" in
+    UNKNOWN*|UNCONFIRMED*)
+        note "CHECK: verify an SSH connection before setup. The installer must run on the instance."
+        ;;
+    *)
+        if [[ $endpoint_status == none ]]; then
+            note "CHECK: No public SSH candidate or Instance Connect Endpoint found. Verify another way to reach the instance, or set up public SSH or an Instance Connect Endpoint."
+        else
+            note "CHECK: verify a private connection before setup. For Instance Connect Endpoint, check the endpoint's outbound and instance's inbound TCP port 22 rules. The installer must run on the instance."
+        fi
+        ;;
+esac
+
+if [[ -n $eip ]]; then
+    ip_choice="keep $eip"
+elif ((eip_unknown)); then
+    ip_choice="<check Elastic IP first>"
+else
+    ip_choice="changing, or allocate one"
+fi
 echo
 echo "Suggested stack settings: InstanceId=$instance  InstanceRoleName=${role:-${role_unknown:+<check first>}}  IP: $ip_choice"
 if [[ -s $unreadable ]]; then

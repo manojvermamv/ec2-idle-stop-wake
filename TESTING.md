@@ -82,6 +82,18 @@ sudo bash -c 'set -a; . /etc/ec2-idle.conf; exec python3 /usr/local/sbin/ec2_idl
 
 **You should see:** every line starting with `OK`, then `All checks passed.`, and a test email arrives. Connected over SSH and want the check to confirm your login is seen? Add `--expect-session` (it fails in a Session Manager shell, which is counted separately).
 
+## Dry-run on the instance
+
+Run the installed timer once with its normal settings and a separate state folder. Repeat the same command to build up idle time across checks.
+
+```bash
+sudo bash -c 'set -a; . /etc/ec2-idle.conf; exec /usr/bin/python3 -I -S /usr/local/sbin/ec2_idle.py --dry-run /run/ec2-idle/dry-run'
+```
+
+The log starts with `DRY RUN`. This mode uses real guest activity checks and logs the emails and stop it would request. It does not call AWS or use the normal timer's state. An existing custom workload probe can still run. If an automatic timer is already active, pause it or put its service in dry-run mode before testing on a host that must stay running.
+
+Use read-only status and a fresh SSH login to check that the countdown starts over. Leave an SSH command running quietly through a timer tick, then disconnect and verify that the countdown resumes. Use the regression tests for a short agent job arriving at the deadline and for AWS wake and stop replies.
+
 ## 🟢 Level 5: Live acceptance cycle
 
 > [!WARNING]

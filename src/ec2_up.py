@@ -10,8 +10,8 @@ library and your wake PIN (no AWS CLI, profile or sign-in). In ~/.ssh/config:
 How it connects:
   1. Fast path: %h:%p (an Elastic IP or DNS name) is tried for 3 seconds. If the
      instance is already up it answers, and the wake page is not called at all.
-  2. Otherwise the wake page starts the instance (it waits on the server side, so
-     this is about one request), reports its current IP, and that IP is used.
+  2. Otherwise the wake page starts the instance. After the start is accepted,
+     the helper checks status until it has an IP address and SSH answers.
 With a changing IP, set HostName to a made-up alias so step 1 simply fails fast.
 """
 
@@ -31,13 +31,17 @@ WAIT_STEP = 25        # seconds the wake page may wait per request
 ENDED = {"shutting-down", "terminated"}
 
 
-def call(args, action, wait=0):
+def call(args, action, wait=0, *, timeout=None):
     """POST to the wake page. Returns (HTTP status, JSON body)."""
-    body = json.dumps({"action": action, "pin": args.pin, "wait": wait}).encode("utf-8")
+    fields = {"action": action, "pin": args.pin, "wait": wait}
+    if action == "status":
+        fields["uptime"] = False
+    body = json.dumps(fields).encode("utf-8")
     request = urllib.request.Request(args.url, data=body, method="POST",
                                      headers={"content-type": "application/json"})
+    request_timeout = wait + 15 if timeout is None else min(wait + 15, timeout)
     try:
-        with urllib.request.urlopen(request, timeout=wait + 15) as response:
+        with urllib.request.urlopen(request, timeout=request_timeout) as response:
             return response.status, json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as error:
         try:
@@ -58,22 +62,39 @@ def connect(address, port, timeout):
 def wait_for_ssh(args):
     """Return (address, connection) once SSH answers, waking the instance if needed."""
     deadline = time.monotonic() + args.timeout
-    if args.host:
+    remaining = deadline - time.monotonic() if args.host else 0
+    if remaining > 0:
         try:
-            return args.host, connect(args.host, args.port, FAST_TIMEOUT)
+            connection = connect(args.host, args.port, min(FAST_TIMEOUT, remaining))
         except OSError:
             pass  # not up (or not a fixed address): ask the wake page
+        else:
+            if time.monotonic() < deadline:
+                return args.host, connection
+            connection.close()
     action = "status" if args.no_wake else "wake"
     announced = False
     last = "waiting for the instance"
-    while time.monotonic() < deadline:
-        wait = 0 if args.no_wake else max(0, min(WAIT_STEP, int(deadline - time.monotonic()) - 5))
-        _, data = call(args, action, wait)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        wait = max(0, min(WAIT_STEP, int(remaining) - 5)) if action == "wake" else 0
+        try:
+            _, data = call(args, action, wait, timeout=remaining)
+        except OSError:
+            if time.monotonic() >= deadline:
+                break
+            raise
         state = data.get("state", "unknown")
         if state in ENDED:
             raise RuntimeError(f"the instance is {state}")
         if args.no_wake and state != "running":
             raise RuntimeError(f"the instance is {state}, and --no-wake is set")
+        if data.get("startAccepted") is True:
+            action = "status"
+        if action == "status" and not args.no_wake and state in {"stopping", "stopped"}:
+            raise RuntimeError(f"the instance is {state} after the wake request was accepted")
         if state != "running" and not announced:
             print(f"Waking EC2 (state {state}). Your SSH request will continue by itself.",
                   file=sys.stderr)
@@ -81,17 +102,26 @@ def wait_for_ssh(args):
         last = f"state {state}"
         address = data.get("privateIp" if args.private_ip else "publicIp")
         if state == "running" and address:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                connection = connect(address, args.port, 5)
+                connection = connect(address, args.port, min(5, remaining))
             except OSError as error:   # running, but sshd needs a few more seconds
                 last = f"{address}:{args.port} {error}"
             else:
+                if time.monotonic() >= deadline:
+                    connection.close()
+                    break
                 if announced:
                     print("EC2 is ready.", file=sys.stderr)
                 return address, connection
         elif state == "running":
             last = "the instance has no " + ("private" if args.private_ip else "public") + " IP"
-        time.sleep(2 if state == "running" else 1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(2 if state == "running" else 1, remaining))
     raise RuntimeError(f"SSH not reachable after {args.timeout} seconds. Last check: {last}.")
 
 

@@ -135,7 +135,7 @@ AWS charges **nothing extra for stopping and starting**. You pay the normal rate
 | 💾 **Disk storage** | All month, even while stopped. |
 | 🌍 **Fixed IP address** (optional) | About US$3.65/month. Without one, the address changes at each start and the wake page shows the new one. |
 | ✉️ **Email, wake page, schedule, optional alarm** | Expected US$0. Normal use fits inside the AWS free allowances. |
-| 🔢 **Wrong-PIN counter** (DynamoDB) | Well under US$0.01 a month for normal use. It's billed per request, and each wake page request makes a few tiny operations (one read, one write and one delete). |
+| 🔢 **Wrong-PIN counter** (DynamoDB) | Well under US$0.01 a month for normal use. It's billed per request, and a successful request normally only reads the counter. |
 
 <details>
 <summary><b>Price details and links</b></summary>
@@ -149,7 +149,7 @@ AWS charges **nothing extra for stopping and starting**. You pay the normal rate
 | Lambda wake page | The first 1 million requests and 400,000 GB-seconds each month are free. [Lambda pricing](https://aws.amazon.com/lambda/pricing/) |
 | EventBridge Scheduler | The first 14 million runs each month are free. [EventBridge pricing](https://aws.amazon.com/eventbridge/pricing/) |
 | CloudWatch alarm (optional) | The first 10 alarms are free. [CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/) |
-| DynamoDB (wrong-PIN counter) | On-demand, billed per request. Each wake page request makes a few tiny operations (one read, one write and one delete), so normal use costs well under US$0.01 a month. [DynamoDB pricing](https://aws.amazon.com/dynamodb/pricing/on-demand/) |
+| DynamoDB (wrong-PIN counter) | On-demand, billed per request. A successful request normally only reads the counter. [DynamoDB pricing](https://aws.amazon.com/dynamodb/pricing/on-demand/) |
 | CloudFormation | No charge. |
 
 </details>
