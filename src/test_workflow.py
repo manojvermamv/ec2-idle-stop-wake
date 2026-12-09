@@ -276,7 +276,7 @@ class ActivityTests(Case):
             (process / "comm").write_bytes(b"sshd\n")
             # Use a fixture for the executable ownership check as CI may run unprivileged.
             (process / "exe").symlink_to("/usr/sbin/sshd")
-            real_stat = os.stat
+            real_stat = Path.stat
 
             def stat(path, *args, **kwargs):
                 if str(path) == str(process / "exe"):
@@ -284,7 +284,7 @@ class ActivityTests(Case):
                 return real_stat(path, *args, **kwargs)
 
             with patch.object(ec2_idle, "PROC_ROOT", proc), \
-                    patch.object(ec2_idle.os, "stat", side_effect=stat), \
+                    patch.object(Path, "stat", autospec=True, side_effect=stat), \
                     patch.object(ec2_idle, "remote_sessions", return_value=0), \
                     patch.object(ec2_idle, "ssm_session", return_value=False):
                 (process / "cmdline").write_bytes(b"sshd: alice [net]\0")

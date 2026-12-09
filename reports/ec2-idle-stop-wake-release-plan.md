@@ -28,3 +28,5 @@ Use the existing guide and review as references. Add no temporary test data, con
 - The installed service runs in dry-run mode with separate state and an outbound IP block. The regular timer remains enabled.
 - A temporary loopback SSH connection held a quiet command for 75 seconds. The installed timer reset the idle clock while it was connected. A separate dry-run check caught a successful short SSH command after it disconnected.
 - A dry-run check with an elapsed idle deadline logged that it would request a stop and send the stopped email. It sent neither. No physical shutdown, manual stop, or production CloudFormation update was part of this verification.
+- An accelerated dry-run timeline also verified a 15-minute open SSH connection and brief reconnects 10 and 15 minutes apart. None requested a stop.
+- The first GitHub run found an SSH test fixture that depended on Python's file-stat handling. The fixture now supplies the simulated executable ownership directly, without relying on an OpenSSH installation in the container.
