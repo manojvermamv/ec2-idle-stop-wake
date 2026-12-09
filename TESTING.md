@@ -84,15 +84,24 @@ sudo bash -c 'set -a; . /etc/ec2-idle.conf; exec python3 /usr/local/sbin/ec2_idl
 
 ## Dry-run on the instance
 
-Run the installed timer once with its normal settings and a separate state folder. Repeat the same command to build up idle time across checks.
+Check the installed service command. If it already includes `--dry-run`, let the timer run on its usual schedule. Disconnect SSH so the countdown can advance, then read the recent log after reconnecting. Look for `DRY RUN` and the actions the timer would have requested.
 
 ```bash
-sudo bash -c 'set -a; . /etc/ec2-idle.conf; exec /usr/bin/python3 -I -S /usr/local/sbin/ec2_idle.py --dry-run /run/ec2-idle/dry-run'
+systemctl show -p ExecStart ec2-idle.service
+sudo journalctl -u ec2-idle.service -b -n 30 --no-pager
 ```
 
-The log starts with `DRY RUN`. This mode uses real guest activity checks and logs the emails and stop it would request. It does not call AWS or use the normal timer's state. An existing custom workload probe can still run. If an automatic timer is already active, pause it or put its service in dry-run mode before testing on a host that must stay running.
+On a standard live install, pause the live timer before testing on a host that must stay running. A one-off check can read the installed settings and use a fresh state folder. If `ExecStart` shows a different Python path, use that path below.
 
-Use read-only status and a fresh SSH login to check that the countdown starts over. Leave an SSH command running quietly through a timer tick, then disconnect and verify that the countdown resumes. Use the regression tests for a short agent job arriving at the deadline and for AWS wake and stop replies.
+```bash
+sudo systemctl stop ec2-idle.timer ec2-idle.service &&
+  sudo systemctl disable ec2-idle.timer &&
+  sudo bash -c 'set -a; . /etc/ec2-idle.conf; dir=$(mktemp -d /run/ec2-idle-check.XXXXXX) && exec /usr/bin/python3 -I -S /usr/local/sbin/ec2_idle.py --dry-run "$dir"'
+```
+
+The one-off check uses the real activity checks and logs what it would do without calling AWS to stop or send email. An existing custom workload probe can still run. Expect an active SSH connection to show as busy. Use a scheduled dry-run service and disconnect to see the idle countdown advance. The one-off check does not re-enable the live timer.
+
+A signed-in SSH connection keeps resetting the clock. To check both sides, leave a quiet SSH command running through one tick, then disconnect and verify the idle countdown in the log. Use the regression tests for short jobs and logins at the shutdown deadline and for AWS wake and stop replies.
 
 ## 🟢 Level 5: Live acceptance cycle
 
@@ -164,6 +173,8 @@ CI can't start systemd inside a container, so it can't enable the timer or stop 
 | Any `.md` file | `python src/check_docs.py` |
 | `src/ec2-idle-stack.yaml` | Level 2, then update the stack |
 | `src/ec2_up.py` | Level 1, then connect with `ssh ec2-workspace` while the instance is stopped, and again while it's running |
+
+Edit the raw HTML, CSS, and JavaScript in the `PAGE` block of [wake_ec2.py](src/wake_ec2.py). The sync script packages that source into the CloudFormation template, and the tests check that both copies match.
 
 ## 📋 Results so far
 

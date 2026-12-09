@@ -33,6 +33,7 @@ class GuestReleaseTests(unittest.TestCase):
         self.errors = self.enter(redirect_stderr(StringIO()))
         self.enter(patch.object(ec2_idle, "remote_sessions", return_value=0))
         self.enter(patch.object(ec2_idle, "ssh_session", return_value=False))
+        self.real_ssh_login_since = ec2_idle.ssh_login_since
         self.enter(patch.object(ec2_idle, "ssh_login_since", return_value=False))
         self.enter(patch.object(ec2_idle, "ssm_session", return_value=False))
         self.enter(patch.object(ec2_idle, "idle_lock_busy", return_value=None))
@@ -82,6 +83,81 @@ class GuestReleaseTests(unittest.TestCase):
             self.stop.assert_not_called()
             self.tick(1180, WATCH="agents")
         self.stop.assert_called_once_with(CONTEXT)
+
+    def test_agent_server_first_seen_on_final_check_defers_shutdown(self):
+        ec2_idle.record(self.state, {"since": 1000, "last": 1060, "warned": 1060})
+        with patch.object(ec2_idle, "watch_scan", side_effect=[[], self.agent(1)]):
+            self.tick(1120, WATCH="agents")
+        self.stop.assert_not_called()
+        self.assertEqual(ec2_idle.load(self.cpu), {})
+
+    def test_short_ssh_login_during_probe_is_seen_on_next_check(self):
+        ec2_idle.record(self.state, {"since": 1000, "last": 1100, "warned": 1060})
+        login = []
+
+        def run_probe(*args, **kwargs):
+            if not login:
+                login.append(1111)
+                self.clock.return_value = 1112
+            return subprocess.CompletedProcess(args, 1)
+
+        with patch.object(ec2_idle, "run", side_effect=run_probe), \
+                patch.object(ec2_idle, "ssh_login_since", side_effect=lambda cutoff: bool(login and login[0] > cutoff)):
+            self.tick(1110, WORK_PROBE="/fixture")
+            self.tick(1172, WORK_PROBE="/fixture")
+        self.stop.assert_not_called()
+        self.assertEqual(ec2_idle.load(self.state), {})
+
+    def test_login_during_final_probe_prevents_shutdown(self):
+        ec2_idle.record(self.state, {"since": 1000, "last": 1060, "warned": 1060})
+        login = []
+        probes = []
+
+        def run_probe(*args, **kwargs):
+            probes.append(args)
+            if len(probes) == 2:
+                login.append(1121)
+                self.clock.return_value = 1122
+            return subprocess.CompletedProcess(args, 1)
+
+        with patch.object(ec2_idle, "run", side_effect=run_probe), \
+                patch.object(ec2_idle, "ssh_login_since", side_effect=lambda cutoff: bool(login and login[0] > cutoff)):
+            self.tick(1120, WORK_PROBE="/fixture")
+        self.assertEqual(len(probes), 2)
+        self.stop.assert_not_called()
+        self.assertEqual(ec2_idle.load(self.state), {})
+
+    def test_journal_timeout_restarts_idle_clock(self):
+        ec2_idle.record(self.state, {"since": 1000, "last": 1100, "ssh_since": 1100, "warned": 1060})
+        with patch.object(ec2_idle, "ssh_login_since", self.real_ssh_login_since), \
+                patch.object(ec2_idle, "run", side_effect=subprocess.TimeoutExpired(["journalctl"], 5)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.tick(1110)
+            self.assertEqual(ec2_idle.load(self.state), {})
+            self.tick(1170)
+        self.stop.assert_not_called()
+        self.assertEqual(ec2_idle.load(self.state)["since"], 1170)
+
+    def test_delayed_tick_still_sees_login_during_final_probe(self):
+        ec2_idle.record(self.state, {"since": 800, "last": 1030, "ssh_since": 1000, "warned": 1000})
+        calls = []
+
+        def run(*args, **kwargs):
+            if args[0] == "journalctl":
+                messages = '{"_UID":"0","_EXE":"/usr/sbin/sshd","MESSAGE":"Accepted publickey",' \
+                           '"__MONOTONIC_TIMESTAMP":"1300000000"}' if len(calls) == 2 else ""
+                return subprocess.CompletedProcess(args, 0, messages, "")
+            calls.append(args)
+            if len(calls) == 2:
+                self.clock.return_value = 1301
+            return subprocess.CompletedProcess(args, 1)
+
+        with patch.object(ec2_idle, "ssh_login_since", self.real_ssh_login_since), \
+                patch.object(ec2_idle, "run", side_effect=run):
+            self.tick(1299, WORK_PROBE="/fixture")
+        self.assertEqual(len(calls), 2)
+        self.stop.assert_not_called()
+        self.assertEqual(ec2_idle.load(self.state), {})
 
     def test_malformed_topic_fails_standalone_check(self):
         self.stop.side_effect = ec2_idle.AwsError("DryRunOperation", "OK")

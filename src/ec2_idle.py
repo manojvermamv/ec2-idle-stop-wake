@@ -168,10 +168,10 @@ def ssh_login_since(last_tick):
     try:
         result = run("journalctl", "--boot", "--no-pager", "--quiet", "--output=json",
                      "--since=-6min", "_UID=0", *("_COMM=" + name for name in names), timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
+    except FileNotFoundError:
+        # Active SSH sessions are still checked on hosts without journalctl.
         return False
-    if result.returncode:
-        return False
+    result.check_returncode()
     for line in result.stdout.splitlines():
         try:
             entry = json.loads(line)
@@ -441,7 +441,7 @@ def watch_busy(cfg, cpu_path, *, scheduled=True, first_busy=None):
                 if working:
                     after["busy:" + job["key"]] = True
                 if not (working and scheduled and before.get("busy:" + job["key"])):
-                    if working and first_busy is not None:
+                    if first_busy is not None and (working or not isinstance(last, int)):
                         first_busy.append(job["name"])
                     continue
             # A newly seen agent counts as activity once, because it has just started. After that it counts
@@ -456,14 +456,22 @@ def watch_busy(cfg, cpu_path, *, scheduled=True, first_busy=None):
     return reason
 
 
-def busy_reason(probe, check_sessions=True, watched=None, lock_hours=WATCH_DEFAULT_HOURS, last_tick=None):
+def ssh_activity(last_tick):
+    if remote_sessions():
+        return "remote login session"
+    if ssh_session():
+        return "authenticated SSH connection"
+    if ssh_login_since(last_tick):
+        return "SSH login since previous check"
+    return None
+
+
+def busy_reason(probe, check_sessions=True, watched=None, lock_hours=WATCH_DEFAULT_HOURS,
+                last_tick=None, final_check=False):
     if check_sessions:
-        if remote_sessions():
-            return "remote login session"
-        if ssh_session():
-            return "authenticated SSH connection"
-        if ssh_login_since(last_tick):
-            return "SSH login since previous check"
+        ssh = ssh_activity(last_tick)
+        if ssh:
+            return ssh
         if ssm_session():
             return "Session Manager session"
         held = idle_lock_busy(lock_hours)
@@ -479,7 +487,8 @@ def busy_reason(probe, check_sessions=True, watched=None, lock_hours=WATCH_DEFAU
             return "workload"
         if result.returncode != 1:
             raise RuntimeError(f"workload probe exited {result.returncode}")
-    return None
+    # Workload checks can take time. Look for logins that arrived while they ran.
+    return ssh_activity(last_tick) if check_sessions and final_check else None
 
 
 # AWS access without the AWS CLI (imported only when needed) ---------------
@@ -937,8 +946,10 @@ def watch(cfg, state_path, health_path=None):
     def activity(scheduled):
         watched = (lambda: watch_busy(cfg, cpu_path, scheduled=scheduled,
                                       first_busy=first_busy)) if cfg.watch else None
+        last_tick = before.get("ssh_since", before.get("last")) if scheduled else ssh_since
         try:
-            return busy_reason(cfg.probe, watched=watched, lock_hours=cfg.watch_max, last_tick=before.get("last"))
+            return busy_reason(cfg.probe, watched=watched, lock_hours=cfg.watch_max,
+                               last_tick=last_tick, final_check=not scheduled)
         except (OSError, subprocess.SubprocessError, RuntimeError):
             record(state_path, stop_marker(before))
             raise
@@ -950,6 +961,7 @@ def watch(cfg, state_path, health_path=None):
             record(emails_path, emails)
         record(state_path, {})
 
+    ssh_since = time.monotonic()
     busy = activity(scheduled=True)
     now = time.monotonic()
     state = advance(before, now, busy)
@@ -959,6 +971,8 @@ def watch(cfg, state_path, health_path=None):
         return
 
     elapsed = now - state["since"]
+    # Let the next scan see logins that arrive while this check is still running.
+    state["ssh_since"] = ssh_since
     record(state_path, state)
     print(f"Idle for {elapsed / 60:.1f} minutes.", flush=True)
 

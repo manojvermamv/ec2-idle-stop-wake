@@ -18,6 +18,7 @@ ssm = boto3.client("ssm", config=Config(connect_timeout=2, read_timeout=2,
                                         retries={"total_max_attempts": 1}))
 
 POLL_SECONDS = 4
+STOPPED_CONFIRM_CHECKS = 4
 MAX_WAIT_SECONDS = 150
 TEXT_WAKE_WAIT = 120
 UPTIME_WAIT_SECONDS = 8
@@ -209,6 +210,7 @@ const states = {
   requesting: "Sending wake request", stoppingRequest: "Sending stop request", error: "Request failed",
 };
 let timer = null, began = 0, lastState = "";
+const stoppedConfirmChecks = 4;
 try { const saved = localStorage.getItem("wakePin"); if (saved) { $("pin").value = saved; $("remember").checked = true; } } catch (e) {}
 
 function note(text) {
@@ -272,7 +274,7 @@ async function call(action, waking) {
   return failed ? null : data;
 }
 
-async function run(action, attempt = 0, waking = action === "wake") {
+async function run(action, attempt = 0, waking = action === "wake", stoppedChecks = 0) {
   clearTimeout(timer);
   if (!$("pin").value.trim()) {
     $("pin").value = "";
@@ -293,13 +295,18 @@ async function run(action, attempt = 0, waking = action === "wake") {
     const data = await call(action, waking);
     if (!data || !waking) return;
     const next = data.startAccepted === true ? "status" : action;
-    if (next === "status" && ["stopping", "stopped"].includes(data.state)) {
+    stoppedChecks = next === "status" && data.state === "stopped" ? stoppedChecks + 1 : 0;
+    if (next === "status" && (data.state === "stopping" || stoppedChecks >= stoppedConfirmChecks)) {
       $("detail").textContent = data.message || "Wake ended before the instance was ready.";
       $("detail").hidden = false;
     } else if (data.ready) {
       note("Ready");
     } else if (attempt < 60 && !["terminated", "shutting-down"].includes(data.state)) {
-      timer = setTimeout(() => run(next, attempt + 1, true), 5000);
+      if (stoppedChecks) {
+        $("detail").textContent = "Checking whether the instance is starting.";
+        $("detail").hidden = false;
+      }
+      timer = setTimeout(() => run(next, attempt + 1, true, stoppedChecks), 5000);
     }
   } catch (e) {
     show({ error: "Network error. Try again." }, true);
@@ -610,20 +617,23 @@ def wake(instance_id, budget):
         accepted = accepted or state in {"pending", "running"}
         stopped_checks = stopped_checks + 1 if accepted and state == "stopped" else 0
         data = summary(instance, state)
-        if data["ready"] or state in ENDED or (accepted and state == "stopping") or stopped_checks >= 2:
+        start_failed = accepted and (state == "stopping" or stopped_checks >= STOPPED_CONFIRM_CHECKS)
+        if data["ready"] or state in ENDED or start_failed:
             break
         if time.monotonic() - began + POLL_SECONDS > budget:
             break
         time.sleep(POLL_SECONDS)
     if data["ready"]:
         note("ready")
-    elif accepted and state in {"stopped", "stopping"}:
+    elif start_failed:
         data["message"] = "The instance did not stay up. Check its status before trying Wake again."
+    elif accepted and state == "stopped":
+        data["message"] = "AWS accepted the start. Check status again to confirm the instance state."
     elif state == "stopping":
         data["message"] = "The instance is still stopping. Retry Wake after it stops."
     elif state not in ENDED:
         data["message"] = "Starting. This usually takes under a minute."
-    return {**data, "startAccepted": accepted, "progress": progress}
+    return {**data, "startAccepted": accepted, "progress": progress}, start_failed
 
 
 def stop(instance_id, text):
@@ -712,11 +722,11 @@ def ec2_action(action, fields, text, context):
         budget = wait_seconds(fields, text, action, context)
     except (TypeError, ValueError, OverflowError):
         return reply(400, {"error": "wait must be a number of seconds"}, text)
-    data = wake(instance_id, budget)
+    data, start_failed = wake(instance_id, budget)
     print(f"wake: {data['state']} ready={data['ready']} after {data['progress'][-1]['seconds']}s")
     if data["ready"]:
         status = 200
-    elif data["state"] in ENDED or data["state"] == "stopping" or (data["startAccepted"] and data["state"] == "stopped"):
+    elif data["state"] in ENDED or data["state"] == "stopping" or start_failed:
         status = 409
     else:
         status = 202

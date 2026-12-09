@@ -424,7 +424,7 @@ Host ec2-workspace
 **Options** (add them to the `ProxyCommand` line):
 - `--no-wake` connects only if the instance is already running.
 - `--private-ip` is for connecting over a VPN.
-- `--timeout 600` waits longer than the default 300 seconds.
+- `--timeout 600` gives wake and connection checks a larger budget than the default 300 seconds. A network operation already in progress can finish after the budget expires.
 
 **To try it by hand** (not in the config), add `--check`: it wakes the instance and prints the address, without relaying SSH.
 

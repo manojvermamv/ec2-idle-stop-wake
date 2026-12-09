@@ -104,7 +104,7 @@ Send `GET` with `Accept: application/json` to the wake URL to discover the API. 
 
 `ready` means EC2 is running and has an address. `uptimeSeconds` is whole seconds since Linux boot, or `null` if a fresh reading is unavailable. On a `429`, honor `retryAfterSeconds` before retrying.
 
-When a wake reply has `startAccepted: true`, follow it with `status` requests. Use `"uptime": false` on status requests to skip the guest uptime lookup while waiting for SSH. A later `stopped` state ends that wake attempt. Send a new wake only if you intend to start the instance again.
+When a wake reply has `startAccepted: true`, follow it with `status` requests. Use `"uptime": false` on status requests to skip the guest uptime lookup while waiting for SSH. AWS may briefly return the previous `stopped` state after accepting a start. The browser and SSH helper confirm several readings before ending that wake attempt. If a fresh status check confirms the instance is stopped, send a new wake only if you intend to start it again.
 
 ```python
 import json, os, urllib.request

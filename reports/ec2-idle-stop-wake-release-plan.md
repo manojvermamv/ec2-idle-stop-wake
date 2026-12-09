@@ -30,3 +30,9 @@ Use the existing guide and review as references. Add no temporary test data, con
 - A dry-run check with an elapsed idle deadline logged that it would request a stop and send the stopped email. It sent neither. No physical shutdown, manual stop, or production CloudFormation update was part of this verification.
 - An accelerated dry-run timeline also verified a 15-minute open SSH connection and brief reconnects 10 and 15 minutes apart. None requested a stop.
 - The first GitHub run found an SSH test fixture that depended on Python's file-stat handling. The fixture now supplies the simulated executable ownership directly, without relying on an OpenSSH installation in the container.
+
+## Follow-up checks before enabling auto-stop
+
+- Local regressions covered a newly seen agent at the shutdown deadline, a short SSH login during a timer check, and a journal timeout. A real loopback SSH login timed to finish during the final workload probe reset the clock in a network-blocked dry-run service.
+- A separate idle dry run confirmed that a quiet host still logs that it would stop. The updated installed timer remains in dry-run mode.
+- The wake page, API, and SSH helper tests simulated delayed AWS status updates and confirmed that an accepted wake does not send a second start request. The live AWS stack was not updated or tested with a real start or stop.

@@ -28,6 +28,7 @@ import urllib.request
 
 FAST_TIMEOUT = 3      # seconds to try the address from ssh before calling the wake page
 WAIT_STEP = 25        # seconds the wake page may wait per request
+STOPPED_CONFIRM_CHECKS = 4
 ENDED = {"shutting-down", "terminated"}
 
 
@@ -73,6 +74,7 @@ def wait_for_ssh(args):
                 return args.host, connection
             connection.close()
     action = "status" if args.no_wake else "wake"
+    stopped_checks = 0
     announced = False
     last = "waiting for the instance"
     while True:
@@ -93,7 +95,9 @@ def wait_for_ssh(args):
             raise RuntimeError(f"the instance is {state}, and --no-wake is set")
         if data.get("startAccepted") is True:
             action = "status"
-        if action == "status" and not args.no_wake and state in {"stopping", "stopped"}:
+        stopped_checks = stopped_checks + 1 if action == "status" and state == "stopped" else 0
+        if action == "status" and not args.no_wake and (
+                state == "stopping" or stopped_checks >= STOPPED_CONFIRM_CHECKS):
             raise RuntimeError(f"the instance is {state} after the wake request was accepted")
         if state != "running" and not announced:
             print(f"Waking EC2 (state {state}). Your SSH request will continue by itself.",
@@ -121,7 +125,8 @@ def wait_for_ssh(args):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(2 if state == "running" else 1, remaining))
+        delay = 4 if stopped_checks else 2 if state == "running" else 1
+        time.sleep(min(delay, remaining))
     raise RuntimeError(f"SSH not reachable after {args.timeout} seconds. Last check: {last}.")
 
 
@@ -157,7 +162,9 @@ def main(argv=None):
     parser.add_argument("host", nargs="?", help="ssh's %%h: tried first, so a running instance skips the wake page")
     parser.add_argument("port", nargs="?", type=int, default=22, help="ssh's %%p (default 22)")
     parser.add_argument("--pin-file", help="file with your wake PIN (default: the EC2_WAKE_PIN variable)")
-    parser.add_argument("--timeout", type=int, default=300, help="seconds to wait in total (default 300)")
+    parser.add_argument("--timeout", type=int, default=300,
+                        help="wake and connection wait budget in seconds (default 300); "
+                             "network operations may finish after the budget expires")
     parser.add_argument("--private-ip", action="store_true", help="connect to the private IP")
     parser.add_argument("--no-wake", action="store_true", help="never start it; only connect if already running")
     parser.add_argument("--check", action="store_true", help="wake and report the address, without relaying SSH")

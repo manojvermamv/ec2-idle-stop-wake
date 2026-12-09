@@ -1415,13 +1415,34 @@ class LambdaTests(Case):
 
     def test_accepted_wake_that_returns_to_stopped_does_not_start_twice(self):
         self.enter(patch.object(self.module.time, "sleep"))
-        self.states(("stopped", None), ("pending", None), ("stopped", None), ("stopped", None))
+        self.states(("stopped", None), ("pending", None), *([("stopped", None)] * 4))
         self.ec2.start_instances.return_value = {
             "StartingInstances": [{"CurrentState": {"Name": "pending"}}]}
         status, data = self.post({"action": "wake", "pin": self.PIN, "wait": 40})
         self.assertEqual((status, data["state"]), (409, "stopped"))
         self.assertTrue(data["startAccepted"])
         self.ec2.start_instances.assert_called_once_with(InstanceIds=["i-test"])
+
+    def test_accepted_wake_can_recover_after_two_stale_stopped_replies(self):
+        self.enter(patch.object(self.module.time, "sleep"))
+        self.states(("stopped", None), ("stopped", None), ("stopped", None),
+                    ("pending", None), ("running", "192.0.2.10"))
+        self.ec2.start_instances.return_value = {
+            "StartingInstances": [{"CurrentState": {"Name": "pending"}}]}
+        status, data = self.post({"action": "wake", "pin": self.PIN, "wait": 40})
+        self.assertEqual((status, data["state"]), (200, "running"))
+        self.ec2.start_instances.assert_called_once()
+
+    def test_short_wake_wait_preserves_an_accepted_start_after_one_old_read(self):
+        self.enter(patch.object(self.module.time, "sleep"))
+        self.enter(patch.object(self.module.time, "monotonic", side_effect=[0, 0, 0, 0, 4, 4]))
+        self.states(("stopped", None), ("stopped", None))
+        self.ec2.start_instances.return_value = {
+            "StartingInstances": [{"CurrentState": {"Name": "pending"}}]}
+        status, data = self.post({"action": "wake", "pin": self.PIN, "wait": 4})
+        self.assertEqual((status, data["state"]), (202, "stopped"))
+        self.assertTrue(data["startAccepted"])
+        self.ec2.start_instances.assert_called_once()
 
     def test_status_can_omit_guest_uptime_during_wake_polling(self):
         self.state("running")
