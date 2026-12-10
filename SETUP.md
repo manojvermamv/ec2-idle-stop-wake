@@ -97,7 +97,7 @@ It checks the 5 things that can block setup: an EBS root disk (with no stop prot
 
 Your PIN is the password for the wake page. Generate a random PIN of **at least 16 letters and numbers** in your password manager. The stack accepts 4 to 64 characters. Enter the PIN in the stack form in Step 2.
 
-- **The PIN controls wake, stop, and status access.** Anyone with it can start or stop the instance and view connection details. Five wrong tries lock the page for 15 minutes. The EC2 console remains available through your AWS account.
+- **The PIN controls wake, stop, status, and idle timer reset.** Anyone with it can use those actions and view connection details. Five wrong tries lock the page for 15 minutes. The EC2 console remains available through your AWS account.
 - **Save the PIN in your password manager** and keep it out of Git, screenshots, and chats.
 - **Forgot it later?** Set a new PIN in CloudFormation. See [locked out or forgot your PIN](RUNBOOK.md#-locked-out-or-forgot-the-pin).
 
@@ -105,7 +105,7 @@ Your PIN is the password for the wake page. Generate a random PIN of **at least 
 
 ## Step 2: Create the AWS pieces
 
-The file `src/ec2-idle-stack.yaml` creates the wake page and API, their permissions, a Systems Manager document for reading uptime, and the optional email and schedule. AWS calls this bundle a **stack**.
+The file `src/ec2-idle-stack.yaml` creates the wake page and API, their permissions, a Systems Manager document for guest status and timer reset, and the optional email and schedule. AWS calls this bundle a **stack**.
 
 **▶ Run in:** AWS console · ✏️ **Changes AWS**
 
@@ -388,9 +388,9 @@ Because the timer runs as root, the installer only accepts a `--probe` or `--pyt
 
 | Way | Setup | Every day |
 |---|---|---|
-| 🌐 **Wake page** | Bookmark **WakePageUrl**. | Enter the PIN, then choose **Wake** or **Check status**. Use **Copy** for the SSH command. When running, **Stop instance** asks for confirmation. |
+| 🌐 **Wake page** | Bookmark **WakePageUrl**. | Enter the PIN, then choose **Wake** or **Check status**. The IP is below the state row. Use **Copy** for the SSH command. **Stop instance** and the reset icon in **Auto-stop** both ask for confirmation. |
 | ⌨️ **Terminal** | None. Works anywhere `curl` exists, including Windows 10+. | Run the **TerminalWakeCommand**, then the `ssh:` line it prints. |
-| 🤖 **Code or AI agent** | Use **WakePageUrl** and store the PIN as a secret. | Send the [JSON requests](RUNBOOK.md#-wake-from-a-terminal-or-code) for status, wake or confirmed stop. |
+| 🤖 **Code or AI agent** | Use **WakePageUrl** and store the PIN as a secret. | Send the [JSON requests](RUNBOOK.md#-wake-from-a-terminal-or-code) for status, wake, timer reset, or confirmed stop. |
 | 📌 **Fixed IP** | Add a normal SSH entry with your fixed IP. | Wake first, then connect as usual. |
 | 🔁 **Automatic** (optional) | Add `ec2_up.py` to your SSH config. Needs Python, but no AWS tools. | Run your normal `ssh` command. It **waits while the instance wakes, then connects**, so there's nothing to retry. |
 

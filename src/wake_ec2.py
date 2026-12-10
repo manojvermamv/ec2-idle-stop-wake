@@ -3,6 +3,7 @@
 import base64
 import hmac
 import json
+import math
 import os
 import time
 import urllib.parse
@@ -22,6 +23,7 @@ STOPPED_CONFIRM_CHECKS = 4
 MAX_WAIT_SECONDS = 150
 TEXT_WAKE_WAIT = 120
 UPTIME_WAIT_SECONDS = 8
+GUEST_STATUS_MAX_AGE = 150
 ENDED = {"shutting-down", "terminated"}
 
 HEADERS = {
@@ -38,8 +40,15 @@ Wake and wait until ready (prints progress, IP and SSH command):
 
 Status only:
   curl -d pin=YOUR_PIN <WAKE_URL>
+  Add -d uptime=false to skip guest details while waiting for SSH.
 
-GET with Accept: application/json lists the JSON actions, including stop.
+Reset the idle countdown:
+  curl -d pin=YOUR_PIN -d action=reset <WAKE_URL>
+
+Stop the instance (ends running work):
+  curl -d pin=YOUR_PIN -d action=stop -d confirm=true <WAKE_URL>
+
+GET with Accept: application/json lists all JSON actions.
 Options: wait=0-150 seconds (text wake default 120), format=text|json.
 One-tap bookmark: <WAKE_URL>#YOUR_PIN
 """
@@ -49,8 +58,10 @@ API = {
     "request": {"method": "POST", "contentType": "application/json", "required": ["pin"],
                 "defaultAction": "status"},
     "actions": {
-        "status": {"optional": {"uptime": "false to skip guest uptime"}, "response": INSTANCE_FIELDS + ["uptimeSeconds"]},
+        "status": {"optional": {"uptime": "false to skip guest details"},
+                   "response": INSTANCE_FIELDS + ["uptimeSeconds", "autoStop"]},
         "wake": {"optional": {"wait": "0 to 150 seconds"}, "response": INSTANCE_FIELDS + ["startAccepted", "progress", "message"]},
+        "reset": {"response": INSTANCE_FIELDS + ["uptimeSeconds", "autoStop", "message"]},
         "stop": {"required": {"confirm": True}, "response": ["state", "ready", "message"]},
     },
     "errors": ["error", "retryAfterSeconds"],
@@ -104,15 +115,22 @@ form, .status-panel { min-width: 0; padding: clamp(22px, 4vw, 34px); }
 #pin { width: 100%; min-height: 50px; padding: 10px 54px 10px 14px; font: inherit; color: inherit;
   background: var(--surface); border: 1px solid var(--field-line); border-radius: 10px; }
 #pin-toggle { position: absolute; inset-inline-end: 6px; top: 6px; width: 38px; min-height: 38px;
-  padding: 0; color: var(--muted); background: transparent; font-size: 1.25rem; }
+  padding: 0; color: var(--muted); background: transparent; }
 #pin-toggle:hover, #pin-toggle[aria-pressed=true] { background: var(--panel); color: var(--text); }
+.pin-eye { position: relative; display: block; width: 15px; height: 15px; margin: auto;
+  border: 1.5px solid currentColor; border-radius: 75% 20%; transform: rotate(45deg); }
+.pin-eye::after { content: ""; position: absolute; inset: 50% auto auto 50%; width: 5px; height: 5px;
+  border-radius: 50%; background: currentColor; transform: translate(-50%, -50%); }
+#pin-toggle[aria-pressed=true]::after { content: ""; position: absolute; inset: 50% auto auto 50%;
+  width: 21px; height: 1.5px; background: currentColor; box-shadow: 0 0 0 1px var(--panel);
+  transform: translate(-50%, -50%) rotate(-45deg); }
 .remember { display: flex; align-items: center; gap: 10px; min-height: 44px;
   margin: 5px 0 12px; color: var(--muted); font-size: .9375rem; cursor: pointer; }
 .remember input { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
-.actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 button { min-height: 46px; padding: 9px 14px; font: inherit; font-weight: 650; border-radius: 10px;
   cursor: pointer; border: 1px solid transparent; background: var(--accent); color: var(--on-accent); }
-.actions button { flex: 1 0 auto; white-space: nowrap; }
+.actions button { min-width: 0; padding-inline: 10px; line-height: 1.25; }
 button:hover { background: var(--accent-hover); }
 button.secondary { color: var(--text); background: var(--surface); border-color: var(--field-line); }
 button.secondary:hover { background: var(--panel); }
@@ -132,15 +150,28 @@ button:disabled { opacity: .65; cursor: wait; }
 .facts > div, .connection { padding: 12px; min-width: 0; border: 1px solid var(--line);
   border-radius: 11px; background: var(--tile); }
 dt, .connection-label { font-size: .8125rem; font-weight: 650; color: var(--muted); }
+.facts dt { display: flex; align-items: center; min-height: 36px; }
 dd { margin: 3px 0 0; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#uptime { font-size: 1.125rem; line-height: 1.3; }
+#auto-stop { font-size: .9375rem; }
+.fact-note { display: block; margin-top: 3px; color: var(--muted); font-size: .8125rem; font-weight: 400;
+  text-wrap: balance; }
+.auto-stop-label { justify-content: space-between; gap: 8px; }
+button.reset { width: 36px; min-height: 36px; flex: 0 0 auto; padding: 0; font-size: 1.15rem; line-height: 1; }
 .connection { margin-top: 12px; }
 .connection-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.connection button { min-height: 32px; padding: 3px 8px; font-size: .8125rem; white-space: nowrap; }
-.status-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.connection button { min-height: 36px; padding: 3px 10px; font-size: .8125rem; white-space: nowrap; }
+.status-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.status-controls .state { max-width: 100%; overflow-wrap: anywhere; }
+.status-ip { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 8px; }
+.status-ip-label { color: var(--muted); font-size: .75rem; font-weight: 650; }
+.status-ip code { padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--tile); color: var(--text); font: 600 .8125rem/1.45 ui-monospace, Consolas, monospace;
+  overflow-wrap: anywhere; min-width: 0; max-width: 100%; user-select: all; }
 button.stop { min-height: 36px; padding: 4px 10px; font-size: .875rem; color: var(--bad);
   background: var(--tile); border-color: currentColor; }
 button.stop:hover { background: var(--bad-bg); }
-code { display: block; margin-top: 6px; overflow-wrap: anywhere; font-size: .875rem; }
+.connection code { display: block; margin-top: 6px; overflow-wrap: anywhere; font-size: .875rem; }
 .progress { margin-top: 12px; font-size: .875rem; }
 summary { cursor: pointer; }
 ol { margin: 6px 0 0; padding-left: 23px; }
@@ -150,6 +181,7 @@ ol { margin: 6px 0 0; padding-left: 23px; }
 }
 @media (max-width: 360px) {
   .facts { grid-template-columns: minmax(0, 1fr); }
+  .status-controls .state, button.stop { padding-inline: 8px; }
 }
 </style>
 </head>
@@ -165,7 +197,7 @@ ol { margin: 6px 0 0; padding-left: 23px; }
 <label class="field-label" for="pin">Access PIN</label>
 <div class="pin-field">
 <input id="pin" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
-<button id="pin-toggle" type="button" aria-label="Show PIN" aria-controls="pin" aria-pressed="false">&#128065;&#65038;</button>
+<button id="pin-toggle" type="button" aria-label="Show PIN" aria-controls="pin" aria-pressed="false"><span class="pin-eye" aria-hidden="true"></span></button>
 </div>
 <label class="remember"><input id="remember" type="checkbox"> Remember PIN on this device</label>
 <div class="actions">
@@ -181,10 +213,14 @@ ol { margin: 6px 0 0; padding-left: 23px; }
 <div role="status"><p id="state" class="state" hidden></p></div>
 <button id="stop" type="button" class="stop" hidden>Stop instance</button>
 </div>
+<p id="ip-row" class="status-ip" hidden><span class="status-ip-label">IP address</span><code id="ip"></code></p>
 <p id="detail" class="message" aria-live="polite" hidden></p>
 <dl id="facts" class="facts" hidden>
 <div id="uptime-row" hidden><dt>Uptime</dt><dd id="uptime"></dd></div>
-<div id="ip-row" hidden><dt>IP address</dt><dd id="ip"></dd></div>
+<div id="auto-stop-row" hidden><dt class="auto-stop-label">Auto-stop
+<button id="reset" class="secondary reset" type="button" aria-label="Reset idle timer" title="Reset idle timer" hidden>↻</button>
+</dt><dd aria-live="polite">
+<span id="auto-stop"></span><small id="auto-stop-checked" class="fact-note" hidden></small></dd></div>
 </dl>
 <div id="connection" class="connection" hidden>
 <div class="connection-header">
@@ -227,6 +263,25 @@ function formatUptime(seconds) {
   }).join(" ") || "0s";
 }
 
+function autoStopLabel(status) {
+  const labels = {
+    held: "On hold · Activity detected", waiting: "Waiting for the first idle check",
+    paused: "Paused", "dry-run": "Dry run", checking: "Waiting for the next check",
+    stopping: "Stop requested", reset: "Reset requested",
+  };
+  const seconds = status.remainingSeconds;
+  if (status.state !== "idle" || !Number.isInteger(seconds)) return labels[status.state] || "Unavailable";
+  if (seconds === 0) return "Stop check due";
+  if (seconds < 60) return "Less than 1 min left";
+  const minutes = Math.ceil(seconds / 60);
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor(minutes / 60) % 24;
+  const remainder = minutes % 60;
+  const parts = days ? [days + (days === 1 ? " day" : " days"), hours && hours + " hr"]
+    : [hours && hours + " hr", remainder && remainder + " min"];
+  return "About " + parts.filter(Boolean).join(" ") + " left";
+}
+
 function show(data, failed = false, waking = false) {
   const state = failed ? "error" : data.state;
   $("placeholder").hidden = true;
@@ -239,12 +294,21 @@ function show(data, failed = false, waking = false) {
 
   const ip = !failed && (data.publicIp || data.privateIp);
   const hasUptime = state === "running" && data.uptimeSeconds !== undefined;
-  $("facts").hidden = !ip && !hasUptime;
+  const autoStop = state === "running" && data.autoStop;
+  $("facts").hidden = !hasUptime && !autoStop;
   $("ip-row").hidden = !ip;
   $("ip").textContent = ip || "";
   $("uptime-row").hidden = !hasUptime;
   $("uptime").textContent = Number.isInteger(data.uptimeSeconds)
     ? formatUptime(data.uptimeSeconds) : "Unavailable";
+  $("auto-stop-row").hidden = !autoStop;
+  $("reset").hidden = !autoStop || ["paused", "dry-run", "unavailable", "stopping", "reset"].includes(autoStop.state);
+  $("auto-stop").textContent = autoStop ? autoStopLabel(autoStop) : "";
+  const age = autoStop ? autoStop.checkedAgoSeconds : null;
+  const checked = $("auto-stop-checked");
+  checked.hidden = !Number.isInteger(age);
+  checked.textContent = checked.hidden ? "" : "Last checked " + new Date(Date.now() - age * 1000)
+    .toLocaleTimeString(undefined, {hour: "numeric", minute: "2-digit"});
 
   const ssh = !failed && data.ready && data.ssh;
   $("connection").hidden = !ssh;
@@ -268,8 +332,8 @@ async function call(action, waking) {
   });
   let data = {};
   try { data = await response.json(); } catch (e) { data = { error: "Unexpected response" }; }
-  // Wake and stop can return 409 along with an instance state during a transition.
-  const failed = (!response.ok && response.status !== 409) || typeof data.state !== "string";
+  // Transitions and rejected resets can include a usable instance status.
+  const failed = (!response.ok && response.status !== 409 && action !== "reset") || typeof data.state !== "string";
   show(data, failed, waking);
   return failed ? null : data;
 }
@@ -287,10 +351,10 @@ async function run(action, attempt = 0, waking = action === "wake", stoppedCheck
     $("log").textContent = "";
     $("progress").hidden = true;
     $("progress").open = false;
-    const startingState = { status: "checking", wake: "requesting", stop: "stoppingRequest" };
+    const startingState = { status: "checking", wake: "requesting", stop: "stoppingRequest", reset: "checking" };
     show({ state: startingState[action] });
   }
-  $("wake").disabled = $("status").disabled = true;
+  $("wake").disabled = $("status").disabled = $("reset").disabled = true;
   try {
     const data = await call(action, waking);
     if (!data || !waking) return;
@@ -311,7 +375,7 @@ async function run(action, attempt = 0, waking = action === "wake", stoppedCheck
   } catch (e) {
     show({ error: "Network error. Try again." }, true);
   } finally {
-    $("wake").disabled = $("status").disabled = false;
+    $("wake").disabled = $("status").disabled = $("reset").disabled = false;
   }
 }
 
@@ -322,6 +386,9 @@ $("pin-toggle").addEventListener("click", (event) => {
   event.currentTarget.setAttribute("aria-pressed", String(showPin));
 });
 $("status").addEventListener("click", () => run("status"));
+$("reset").addEventListener("click", () => {
+  if (window.confirm("Reset the idle timer? This gives the instance a fresh idle window.")) return run("reset");
+});
 $("stop").addEventListener("click", () => {
   if (window.confirm("Stop this instance now? This will disconnect users and interrupt running work.")) run("stop");
 });
@@ -373,9 +440,14 @@ def read_request(event):
         fields = json.loads(body) if body.strip() else {}
         if not isinstance(fields, dict):
             raise ValueError("JSON object expected")
-        fields.setdefault("_body", "json")
+        fields["_body"] = "json"
     else:
-        fields = {name: values[-1] for name, values in urllib.parse.parse_qs(body).items()}
+        form = urllib.parse.parse_qs(body, keep_blank_values=True)
+        fields = {name: values[-1] for name, values in form.items() if values[-1]}
+        for name in ("confirm", "uptime"):
+            values = form.get(name, [])
+            if values in (["true"], ["false"]):
+                fields[name] = values[0] == "true"
         fields["_body"] = "form"
     fields["pin"] = str(fields.get("pin") or "").strip()[:128]
     return fields, headers
@@ -397,9 +469,18 @@ def as_text(data):
     if "error" in data:
         return f"error: {data['error']}\n"
     lines = [f"state: {data['state']}", f"ready: {'yes' if data.get('ready') else 'no'}"]
+    if "startAccepted" in data:
+        lines.append(f"start_accepted: {'yes' if data['startAccepted'] else 'no'}")
     if "uptimeSeconds" in data:
         uptime = data["uptimeSeconds"]
         lines.append(f"uptime_seconds: {uptime if uptime is not None else 'unavailable'}")
+    if "autoStop" in data:
+        auto_stop = data["autoStop"]
+        lines.append(f"auto_stop: {auto_stop['state']}")
+        if "remainingSeconds" in auto_stop:
+            lines.append(f"auto_stop_remaining_seconds: {auto_stop['remainingSeconds']}")
+        if "checkedAgoSeconds" in auto_stop:
+            lines.append(f"auto_stop_checked_ago_seconds: {auto_stop['checkedAgoSeconds']}")
     for label, name in (("message", "message"), ("public_ip", "publicIp"),
                         ("private_ip", "privateIp"), ("ssh", "ssh")):
         if data.get(name):
@@ -546,14 +627,51 @@ def describe(instance_id):
     return ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][0]["Instances"][0]
 
 
-def guest_uptime(instance_id):
-    """Read elapsed whole seconds since boot from this guest via the stack's fixed SSM document."""
+def parse_guest_status(output):
+    uptime, *details = output.splitlines()
+    uptime = float(uptime.split()[0])
+    if not math.isfinite(uptime) or uptime < 0:
+        raise ValueError("Invalid guest uptime")
+    result = {"uptimeSeconds": int(uptime), "autoStop": {"state": "unavailable"}}
+    if not details:
+        return result  # An older version of the SSM document sends only uptime.
+    mode = details[0]
+    if mode in {"paused", "dry-run", "reset"}:
+        result["autoStop"]["state"] = mode
+    elif mode == "active":
+        if len(details) == 1:
+            # The timer first checks about five minutes after boot.
+            if uptime < 420:
+                result["autoStop"]["state"] = "waiting"
+            return result
+        try:
+            sample = json.loads(details[1])
+            age = uptime - sample["checked"]
+            state = sample["state"]
+            if not -1 <= age <= GUEST_STATUS_MAX_AGE:
+                return result
+            if state not in {"idle", "held", "checking", "stopping", "unavailable", "reset"}:
+                return result
+            status = {"state": state, "checkedAgoSeconds": max(0, int(age))}
+            if state == "idle":
+                status["remainingSeconds"] = max(0, math.ceil(sample["deadline"] - uptime))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return result
+        result["autoStop"] = status
+    return result
+
+
+def guest_status(instance_id, *, reset=False):
+    """Use the fixed SSM document to read guest status or request a timer reset."""
+    unavailable = {"uptimeSeconds": None, "autoStop": {"state": "unavailable"}}
     document = os.environ.get("UPTIME_DOCUMENT")
     if not document:
-        return None
+        return unavailable
     deadline = time.monotonic() + UPTIME_WAIT_SECONDS
     try:
-        response = ssm.send_command(InstanceIds=[instance_id], DocumentName=document, TimeoutSeconds=30)
+        options = {"Parameters": {"Operation": ["reset"]}} if reset else {}
+        response = ssm.send_command(InstanceIds=[instance_id], DocumentName=document,
+                                    TimeoutSeconds=30, **options)
         command_id = response["Command"]["CommandId"]
         while time.monotonic() < deadline:
             try:
@@ -564,18 +682,17 @@ def guest_uptime(instance_id):
             else:
                 status = result["Status"]
                 if status == "Success":
-                    seconds = int(float(result["StandardOutputContent"].split()[0]))
-                    return seconds if seconds >= 0 else None
+                    return parse_guest_status(result["StandardOutputContent"])
                 if status not in {"Pending", "InProgress", "Delayed"}:
                     print(f"Uptime command ended with status {status}")
-                    return None
+                    return unavailable
             time.sleep(0.5)
     except (BotoCoreError, ClientError, KeyError, IndexError, ValueError, OverflowError) as error:
         reason = error.response["Error"]["Code"] if isinstance(error, ClientError) else type(error).__name__
         print(f"Uptime unavailable ({reason})")
-        return None
+        return unavailable
     print("Uptime command did not respond in time")
-    return None
+    return unavailable
 
 
 def summary(instance, state):
@@ -694,8 +811,8 @@ def lambda_handler(event, context):
         print(f"PIN counter unavailable ({type(error).__name__})")
         return reply(503, {"error": "Temporarily unavailable. Start the instance from the EC2 console."}, text)
     action = str(fields.get("action", "status")).lower()
-    if action not in {"status", "wake", "stop"}:
-        return reply(400, {"error": "action must be status, wake or stop"}, text)
+    if action not in API["actions"]:
+        return reply(400, {"error": "action must be status, wake, stop or reset"}, text)
     try:
         return ec2_action(action, fields, text, context)
     except (ClientError, BotoCoreError, LookupError) as error:
@@ -708,13 +825,26 @@ def ec2_action(action, fields, text, context):
     instance_id = os.environ["INSTANCE_ID"]
     if action == "stop":
         if fields.get("confirm") is not True:
-            return reply(400, {"error": "Confirm the stop with a JSON field named confirm set to true."}, text)
+            return reply(400, {"error": "Confirm the stop with confirm=true in a form or confirm: true in JSON."}, text)
         return stop(instance_id, text)
-    if action == "status":
+    if action in {"status", "reset"}:
         instance = describe(instance_id)
         data = summary(instance, instance["State"]["Name"])
+        if action == "reset":
+            if data["state"] != "running":
+                return reply(409, {**data, "message": "The instance must be running to reset the timer."}, text)
+            data.update(guest_status(instance_id, reset=True))
+            mode = data["autoStop"]["state"]
+            if mode == "reset":
+                data["message"] = "Reset requested. Check status after the next idle check."
+                return reply(202, data, text)
+            if mode in {"paused", "dry-run"}:
+                data["message"] = "The timer must be live to reset it."
+                return reply(409, data, text)
+            data["message"] = "Could not confirm the reset. Check status and try again."
+            return reply(503, data, text)
         if data["state"] == "running" and fields.get("uptime") is not False:
-            data["uptimeSeconds"] = guest_uptime(instance_id)
+            data.update(guest_status(instance_id))
         print(f"status: {data['state']}")
         return reply(200, data, text)
 

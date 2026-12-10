@@ -5,7 +5,7 @@
 > [!TIP]
 > **In short**
 > - **Start:** open your wake page and tap **Wake**.
-> - **Check:** tap **Check status** to see the instance state, uptime and IP address. Use **Copy** next to the SSH command.
+> - **Check:** tap **Check status** to see the instance state and IP address. The same panel shows uptime and auto-stop status when the host can report them.
 > - **Stop:** close your connections. You get one warning email at 30 minutes. At 45 it stops, and you get one "stopped" email with your wake link. (An instance nobody uses stops about 50 minutes after it starts.)
 >
 > `<WAKE_URL>` is your wake page link (**WakePageUrl** in the stack's Outputs tab). `<PIN>` is the PIN you chose, in your password manager.
@@ -18,6 +18,7 @@
 |---|---|
 | Start working | Open the wake page and tap **Wake**, or [use a terminal](#-wake-from-a-terminal-or-code). |
 | Check whether it's on | Wake page → **Check status**, or `curl -d pin=<PIN> <WAKE_URL>` |
+| Give the instance a fresh idle window | Request a reset from the **Auto-stop** card or [use the reset command](#-wake-from-a-terminal-or-code). |
 | Keep it on for a long job | Turn on the [ready-made long-job check](SETUP.md#step-4-install-the-idle-timer-on-the-instance) (`bash install_guest.sh --watch`), or [pause auto-stop](#-change-settings). |
 | Stop it right now | Wake page → **Check status** → **Stop instance**, then confirm. This disconnects users and interrupts running work. |
 | Fix a lock or a forgotten PIN | [Locked out or forgot the PIN](#-locked-out-or-forgot-the-pin) |
@@ -28,7 +29,7 @@
 | Fix a problem | [Fix a problem](#-fix-a-problem) |
 | Remove everything | [Remove everything](#-remove-everything) |
 
-The eye button in the **Access PIN** field shows or hides what you typed. Use **Remember PIN on this device** only on a device you control.
+The eye button in the **Access PIN** field shows or hides what you typed. Use **Remember PIN on this device** only on a device you control. The IP address appears below the state row. Use **Copy** beside the SSH command to copy the whole command.
 
 For a running instance managed by AWS Systems Manager, **Check status** shows **Uptime**, measured from the last Linux boot. It resets when Linux reboots. The API returns `uptimeSeconds` in JSON or `uptime_seconds` in text. If Systems Manager cannot get a fresh reading, the status still shows the EC2 state and reports that uptime is unavailable.
 
@@ -45,11 +46,14 @@ One command wakes the instance, waits until it's ready (up to 2 minutes), and te
 | Mac, Linux, Windows Command Prompt | `curl -d pin=<PIN> -d action=wake <WAKE_URL>` | `curl -d pin=<PIN> <WAKE_URL>` |
 | Windows PowerShell | `curl.exe -d pin=<PIN> -d action=wake <WAKE_URL>` | `curl.exe -d pin=<PIN> <WAKE_URL>` |
 
+To reset the idle timer while the instance is running, add `-d action=reset` to the status command. To stop and end running work, add `-d action=stop -d confirm=true`.
+
 **You should see:**
 
 ```text
 state: running
 ready: yes
+start_accepted: yes
 public_ip: 203.0.113.24
 private_ip: <PRIVATE_IP>
 ssh: ssh ubuntu@203.0.113.24
@@ -61,7 +65,7 @@ progress:
 ```
 
 When `ready: yes` appears, run the `ssh:` line to connect.
-- **`ready: no` after AWS accepted the start:** check status in a few seconds. If it returns to `stopped`, check what happened before asking it to start again.
+- **`start_accepted: yes` with `ready: no`:** check status in a few seconds. If repeated checks still say `stopped`, check what happened before asking it to start again.
 - **The instance was already stopping:** the wake command can wait for it to finish and then request the first start. If the wait ends while it is still stopping, retry wake after it stops.
 
 <details>
@@ -70,6 +74,7 @@ When `ready: yes` appears, run the `ssh:` line to connect.
 | Option | Effect |
 |---|---|
 | `-d wait=60` | How long to wait, 0 to 150 seconds. The default for a wake is 120. |
+| `-d uptime=false` | Skip the guest uptime and auto-stop lookup on a status request. |
 | `-d format=json` | Reply in JSON instead of text. |
 | `curl -f …` | Fail with a non-zero exit code on errors, for scripts. |
 | `curl <WAKE_URL>` | With nothing else, prints these instructions. |
@@ -78,12 +83,12 @@ When `ready: yes` appears, run the `ssh:` line to connect.
 | Reply code | Meaning |
 |---|---|
 | `200` | State returned, or the requested state was reached |
-| `202` | Start or stop is in progress. Check status again. |
+| `202` | Start or stop is in progress, or a reset was queued. Check status again. |
 | `409` | The instance state prevents the requested action. Check the response message. |
 | `403` | Wrong PIN |
 | `429` | Too many wrong PINs. The page is locked for 15 minutes. |
 | `502` | The EC2 request could not be completed. Check the EC2 console. |
-| `503` | The wrong-tries counter is unavailable. Use the EC2 console. |
+| `503` | The wrong-tries counter is unavailable, or the guest did not confirm a reset. Check the response message. |
 | `405` | Wrong HTTP method. Use GET for the page or POST for the API. |
 | `400` | Bad request |
 
@@ -98,13 +103,22 @@ Send `GET` with `Accept: application/json` to the wake URL to discover the API. 
 
 | Action | JSON request | Result |
 |---|---|---|
-| Check status | `{"pin":"<PIN>","action":"status"}` | EC2 state, readiness, available IP addresses, and uptime when running. |
+| Check status | `{"pin":"<PIN>","action":"status"}` | EC2 state, readiness, available IP addresses, and guest uptime and auto-stop status while running. |
 | Wake | `{"pin":"<PIN>","action":"wake","wait":60}` | Starts a stopped instance and waits up to 60 seconds. Returns state and progress. |
+| Reset the idle timer | `{"pin":"<PIN>","action":"reset"}` | Requests a fresh idle window while the instance and idle timer are running. A `202` means the host queued the reset. |
 | Stop | `{"pin":"<PIN>","action":"stop","confirm":true}` | Requests a graceful shutdown. Use only when the user requests a stop. A `202` means the instance is stopping. Check status again to confirm it has stopped. |
 
 `ready` means EC2 is running and has an address. `uptimeSeconds` is whole seconds since Linux boot, or `null` if a fresh reading is unavailable. On a `429`, honor `retryAfterSeconds` before retrying.
 
-When a wake reply has `startAccepted: true`, follow it with `status` requests. Use `"uptime": false` on status requests to skip the guest uptime lookup while waiting for SSH. AWS may briefly return the previous `stopped` state after accepting a start. The browser and SSH helper confirm several readings before ending that wake attempt. If a fresh status check confirms the instance is stopped, send a new wake only if you intend to start it again.
+On the wake page, **Auto-stop** shows the host's estimate at the time you select **Check status**. Work or an open SSH connection can put it on hold. The page can also show that the timer is paused or in dry run. **Unavailable** means the host hasn't provided a fresh reading through Systems Manager. JSON status returns the same details in `autoStop`, with `remainingSeconds` while idle and `checkedAgoSeconds` when available. Terminal status prints `auto_stop`, `auto_stop_remaining_seconds`, and `auto_stop_checked_ago_seconds` when those values apply.
+
+Select **Reset idle timer** in the Auto-stop card and confirm when you want a fresh idle window. The next check applies the reset. A stop already sent to AWS continues. From a terminal, use the same PIN and wake URL:
+
+```bash
+curl -d pin=<PIN> -d action=reset <WAKE_URL>
+```
+
+When a wake reply has `startAccepted: true`, follow it with `status` requests. Use `"uptime": false` to skip both guest details while waiting for SSH. AWS may briefly return the previous `stopped` state after accepting a start. The browser and SSH helper confirm several readings before ending that wake attempt. If a fresh status check confirms the instance is stopped, send a new wake only if you intend to start it again.
 
 ```python
 import json, os, urllib.request
@@ -227,6 +241,7 @@ If emails keep failing, the instance still stops after 3 tries, so it doesn't ru
 | `error: Too many wrong PIN tries` | Wait the time it says (up to 15 minutes), then use the right PIN. The lock ends by itself. It's shared by everyone, so someone else's wrong guesses can lock you out too. If you can't wait, [clear the lock](#-locked-out-or-forgot-the-pin) or start the instance from the EC2 console. If you forgot the PIN, [set a new one](#-locked-out-or-forgot-the-pin). |
 | It shows `pending`, then back to `stopped` | Check the reason in the EC2 console before starting again. If your disks use your own encryption keys, check `EbsKmsKeyArn` and `EbsKmsKeyArns` in the stack. |
 | **Uptime** shows **Unavailable** | In Systems Manager, verify the instance is online as a managed node. Check its SSM agent and instance role ([Setup Step 2](SETUP.md#step-2-create-the-aws-pieces)). |
+| **Auto-stop** shows **Unavailable**, but uptime is visible | Confirm the timer is running and its latest check passed. If you just updated the stack, also install the guest code from the same release and check status again after the next timer check. |
 | Stop returns `502` | Check EC2 stop protection, the Lambda role's `ec2:StopInstances` permission for this instance, and any AWS Organizations controls that apply to it. |
 | `409` during a transition | Check status again. If the instance remains stuck, check its state and events in the EC2 console. |
 | `ready: yes`, but SSH times out | Your security group must allow your IP on port 22. Without a fixed IP, use the new address shown. |

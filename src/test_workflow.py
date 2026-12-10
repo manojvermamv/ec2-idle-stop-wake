@@ -76,6 +76,54 @@ class IdleTests(Case):
         ec2_idle.watch(ec2_idle.load_config(self.env), self.state)
         return json.loads(self.state.read_text())
 
+    def read_status(self):
+        return json.loads(self.state.with_name("status.json").read_text())
+
+    def test_status_follows_the_warning_and_stop_deadlines(self):
+        self.check(1000)
+        self.assertEqual(self.read_status(), {"state": "idle", "checked": 1000, "deadline": 1120})
+        self.check(1075)
+        self.assertEqual(self.read_status(), {"state": "idle", "checked": 1075, "deadline": 1135})
+        self.check(1120)
+        self.stop.assert_not_called()
+        self.check(1135)
+        self.assertEqual(self.read_status(), {"state": "stopping", "checked": 1135})
+
+    def test_status_reports_activity_and_invalidates_failed_checks(self):
+        self.check(1000)
+        self.activity.return_value = "remote login session"
+        self.check(1060)
+        self.assertEqual(self.read_status(), {"state": "held", "checked": 1060})
+        self.activity.side_effect = RuntimeError("check failed")
+        with self.assertRaisesRegex(RuntimeError, "check failed"):
+            self.check(1120)
+        self.assertEqual(self.read_status(), {"state": "unavailable", "checked": 1120})
+
+    def test_manual_reset_starts_a_fresh_idle_window(self):
+        self.check(1000)
+        self.check(1060)
+        request = self.state.with_name("reset-request")
+        request.touch()
+        self.assertEqual(self.check(1120)["since"], 1120)
+        self.assertFalse(request.exists())
+        self.assertEqual(self.read_status(), {"state": "idle", "checked": 1120, "deadline": 1240})
+        self.stop.assert_not_called()
+
+    def test_reset_arriving_during_final_probe_prevents_stop(self):
+        self.check(1000)
+        self.check(1060)
+        request = self.state.with_name("reset-request")
+
+        def activity(*args, **kwargs):
+            if kwargs["final_check"]:
+                request.touch()
+
+        self.activity.side_effect = activity
+        self.check(1120)
+        self.assertFalse(request.exists())
+        self.assertEqual(self.read_status()["state"], "reset")
+        self.stop.assert_not_called()
+
     def test_observed_idle_warns_once_then_stops_once(self):
         self.assertEqual(self.check(1000)["since"], 1000)
         self.assertEqual(self.check(1060)["warned"], 1060)
@@ -1269,7 +1317,7 @@ class LambdaTests(Case):
         self.assertEqual(result["headers"]["content-type"], "application/json")
         spec = json.loads(result["body"])
         self.assertEqual(spec["request"]["method"], "POST")
-        self.assertEqual(set(spec["actions"]), {"status", "wake", "stop"})
+        self.assertEqual(set(spec["actions"]), {"status", "wake", "stop", "reset"})
         self.assertEqual(spec["actions"]["stop"]["required"], {"confirm": True})
         self.assertIn("uptimeSeconds", spec["actions"]["status"]["response"])
         self.assertNotIn(self.PIN, result["body"])
@@ -1299,7 +1347,7 @@ class LambdaTests(Case):
         status, body, kind = self.form(f"pin={self.PIN}&action=wake")
         self.assertEqual((status, kind.split(";")[0]), (200, "text/plain"))
         for line in ("state: running", "ready: yes", "public_ip: 192.0.2.10",
-                     "ssh: ssh alice@192.0.2.10", "progress:", "start requested, now pending"):
+                     "start_accepted: yes", "ssh: ssh alice@192.0.2.10", "progress:", "start requested, now pending"):
             self.assertIn(line, body)
         self.ec2.start_instances.assert_called_once_with(InstanceIds=["i-test"])
 
@@ -1367,6 +1415,68 @@ class LambdaTests(Case):
                                             TimeoutSeconds=30)
         ssm.get_command_invocation.assert_called_with(CommandId="sample", InstanceId="i-test")
         self.ec2.start_instances.assert_not_called()
+
+    def test_running_status_reads_the_idle_deadline_in_the_uptime_request(self):
+        self.state("running")
+        self.module.ssm.send_command.return_value = {"Command": {"CommandId": "sample"}}
+        self.module.ssm.get_command_invocation.return_value = {
+            "Status": "Success",
+            "StandardOutputContent": '3661.75 5168.20\nactive\n'
+                                     '{"state":"idle","checked":3660,"deadline":3800}\n',
+        }
+        with patch.dict(os.environ, {"UPTIME_DOCUMENT": "GuestUptime"}):
+            status, data = self.post({"action": "status", "pin": self.PIN})
+        self.assertEqual((status, data["uptimeSeconds"]), (200, 3661))
+        self.assertEqual(data["autoStop"], {"state": "idle", "remainingSeconds": 139, "checkedAgoSeconds": 1})
+        self.module.ssm.send_command.assert_called_once()
+        self.ec2.stop_instances.assert_not_called()
+
+    def test_pin_protected_reset_queues_only_on_the_running_guest(self):
+        self.state("stopped")
+        self.assertEqual(self.post({"action": "reset", "pin": self.PIN})[0], 409)
+        self.state("running")
+        self.assertEqual(self.post({"action": "reset", "pin": "wrong"})[0], 403)
+        self.module.ssm.send_command.assert_not_called()
+        self.module.ssm.send_command.return_value = {"Command": {"CommandId": "sample"}}
+        self.module.ssm.get_command_invocation.return_value = {
+            "Status": "Success", "StandardOutputContent": "3661.75 5168.20\nreset\n",
+        }
+        with patch.dict(os.environ, {"UPTIME_DOCUMENT": "GuestUptime"}):
+            status, data = self.post({"action": "reset", "pin": self.PIN})
+        self.assertEqual((status, data["autoStop"]), (202, {"state": "reset"}))
+        self.module.ssm.send_command.assert_called_once_with(
+            InstanceIds=["i-test"], DocumentName="GuestUptime", TimeoutSeconds=30,
+            Parameters={"Operation": ["reset"]})
+        self.ec2.start_instances.assert_not_called()
+        self.ec2.stop_instances.assert_not_called()
+
+    def test_reset_cannot_claim_success_when_paused_or_unavailable(self):
+        self.state("running")
+        self.module.ssm.send_command.return_value = {"Command": {"CommandId": "sample"}}
+        with patch.dict(os.environ, {"UPTIME_DOCUMENT": "GuestUptime"}):
+            for mode, expected in (("paused", 409), ("dry-run", 409), ("", 503)):
+                self.module.ssm.get_command_invocation.return_value = {
+                    "Status": "Success", "StandardOutputContent": f"3661.75 5168.20\n{mode}\n",
+                }
+                status, data = self.post({"action": "reset", "pin": self.PIN})
+                self.assertEqual((status, data["state"]), (expected, "running"))
+
+    def test_guest_status_handles_unavailable_and_non_idle_states(self):
+        idle = '{"state":"idle","checked":900,"deadline":4000}'
+        held = '{"state":"held","checked":3655}'
+        for output, expected in (
+            ("3660.00 5000\n", {"state": "unavailable"}),
+            ("3660.00 5000\npaused\n", {"state": "paused"}),
+            ("3660.00 5000\ndry-run\n", {"state": "dry-run"}),
+            ("360.00 5000\nactive\n", {"state": "waiting"}),
+            ("3660.00 5000\nactive\n", {"state": "unavailable"}),
+            ("3660.00 5000\nactive\n" + idle, {"state": "unavailable"}),
+            ("3660.00 5000\nactive\n{", {"state": "unavailable"}),
+            ("3660.00 5000\nactive\n" + held, {"state": "held", "checkedAgoSeconds": 5}),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(self.module.parse_guest_status(output),
+                                 {"uptimeSeconds": int(float(output.split()[0])), "autoStop": expected})
 
     def test_uptime_failure_leaves_ec2_status_available(self):
         self.state("running")
@@ -1446,11 +1556,43 @@ class LambdaTests(Case):
 
     def test_status_can_omit_guest_uptime_during_wake_polling(self):
         self.state("running")
-        with patch.object(self.module, "guest_uptime") as uptime:
+        with patch.object(self.module, "guest_status") as guest:
             status, data = self.post({"action": "status", "pin": self.PIN, "uptime": False})
         self.assertEqual(status, 200)
         self.assertNotIn("uptimeSeconds", data)
-        uptime.assert_not_called()
+        self.assertNotIn("autoStop", data)
+        guest.assert_not_called()
+
+    def test_terminal_status_can_skip_guest_details(self):
+        self.state("running")
+        with patch.object(self.module, "guest_status") as guest:
+            status, body, _ = self.form(f"pin={self.PIN}&action=status&uptime=false")
+        self.assertEqual(status, 200)
+        self.assertNotIn("uptime_seconds:", body)
+        self.assertNotIn("auto_stop:", body)
+        guest.assert_not_called()
+
+    def test_terminal_status_prints_when_the_timer_was_checked(self):
+        self.state("running")
+        guest = {"uptimeSeconds": 500,
+                 "autoStop": {"state": "idle", "remainingSeconds": 240, "checkedAgoSeconds": 10}}
+        with patch.object(self.module, "guest_status", return_value=guest):
+            status, body, _ = self.form(f"pin={self.PIN}&action=status")
+        self.assertEqual(status, 200)
+        self.assertIn("auto_stop_remaining_seconds: 240\n", body)
+        self.assertIn("auto_stop_checked_ago_seconds: 10\n", body)
+
+    def test_form_stop_requires_single_explicit_confirmation(self):
+        self.state("running")
+        body = f"pin={self.PIN}&action=stop"
+        for flags in ("", "&confirm=false", "&confirm=yes", "&confirm=false&confirm=true", "&confirm=&confirm=true"):
+            self.assertEqual(self.form(body + flags)[0], 400)
+        self.assertEqual(self.post({"pin": self.PIN, "action": "stop", "confirm": "true",
+                                    "_body": "form"})[0], 400)
+        self.ec2.stop_instances.assert_not_called()
+        self.ec2.stop_instances.return_value = {"StoppingInstances": [{"CurrentState": {"Name": "stopping"}}]}
+        self.assertEqual(self.form(body + "&confirm=true")[0], 202)
+        self.ec2.stop_instances.assert_called_once_with(InstanceIds=["i-test"])
 
     def test_a_running_instance_is_never_started_again(self):
         self.state("running", "192.0.2.10")

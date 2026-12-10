@@ -145,8 +145,10 @@ sudo systemctl daemon-reload
 - [ ] **Ready-made check:** run the installer with `--watch builds`, start a real build in the background (or a large `pip install`), and run the `--check` command from the [Runbook](RUNBOOK.md#-fix-a-problem). It should list the job under "running now". When you're done, run the installer with `--watch off` if you don't want the check.
 - [ ] **Monthly note:** on the instance, run `sudo sh -c 'echo "{\"month\": \"2020-01\"}" > /var/lib/ec2-idle/health.json'` (any past month works). Within a minute you should get the "idle stop is still working" email, and `cat /var/lib/ec2-idle/health.json` shows the current month. It doesn't send a second one that month.
 - [ ] **Lockout drill:** type a wrong PIN 5 times on the wake page. It should say "Too many wrong PIN tries". Run **ClearLockCommand** from the stack's outputs, then use the right PIN. It should work straight away. (Never use your real PIN in a chat while you do this.)
-- [ ] **Phone:** wake from your phone. Check the PIN eye toggle and **Copy** for the SSH command. The page should show wake progress as EC2 starts.
+- [ ] **Phone:** wake from your phone. Check the PIN eye toggle and **Copy** for the SSH command. **Running** and **Stop instance** share a line, with the labeled IP below. The page should show wake progress as EC2 starts.
 - [ ] **Uptime and JSON:** while the guest is online in Systems Manager, compare **Uptime** and the JSON `uptimeSeconds` with `/proc/uptime`. Request JSON discovery and confirm it contains action names and no instance values.
+- [ ] **Auto-stop status:** with Systems Manager online, check status while an SSH session is open and again after closing it and waiting for an idle check. Look for **On hold** followed by an estimate. Check **Paused** by briefly pausing the timer, then turn it back on.
+- [ ] **Reset idle timer:** select the reset button and cancel to check that the timer stays as it was. Then select the button and confirm, or send the PIN-protected `reset` action. Check status after the next timer check for a fresh idle window.
 - [ ] **Manual stop:** while running, open **Stop instance** and cancel. EC2 should stay running. To test a real shutdown, use a test instance or an approved maintenance window, confirm the stop, then check for **Stopped**.
 
 ---
@@ -191,12 +193,13 @@ Edit the raw HTML, CSS, and JavaScript in the `PAGE` block of [wake_ec2.py](src/
 | `temp_ssh.sh` after the review fixes (refused revoke, unreadable list, closing only one port) against a simulated AWS CLI | ✅ Passed |
 | `discover.sh` with every read denied: reports "UNKNOWN" and "COULD NOT CHECK" instead of "fine" | ✅ Passed (simulated AWS CLI) |
 | `EnableSessionManager=yes` on a live account | ✅ The guest came online in Systems Manager and returned live uptime. Interactive shell was outside this check. |
-| v1.0.1 unit tests and GitHub CI | ✅ 168 unit tests passed locally and all 33 GitHub CI jobs passed |
+| Original v1.0.1 build | ✅ 168 unit tests passed locally and all 33 GitHub CI jobs passed |
 | Idle locks and agent servers on the real Ubuntu 24.04 instance (systemd 255) | ✅ The timer saw a real Linux idle lock and let the idle clock advance with a quiet Codex server. During the v1.0.1 live test it reset the clock when the maintenance Codex server became busy. |
 | v1.0.1 redeploy and short real stop on Ubuntu 24.04 | ✅ The live page matched the release. A second run paused AI process monitoring and email for the test, while SSH and the other workload checks stayed active. The guest requested a stop after two idle minutes. AWS automation confirmed `stopped` and restarted the host. The normal 30-minute warning and 45-minute stop settings returned on boot. The PIN wake and emails were outside this run. |
-| Redesigned wake page and PIN eye toggle | ✅ Checked in Chromium at phone and desktop widths. Deployed controls verified on the live page. |
+| Updated wake page on phone and desktop | ✅ Checked the labeled IP and action layout at 320, 390, 412, and 1440 pixels in Chromium. Verified that the live page served the checked layout. |
+| Updated auto-stop status and reset | ✅ Checked the live countdown, SSH hold, paused timer, and reset from terminal text and JSON. Browser tests confirmed that cancelling the reset sends no request. The host stayed running. |
 | Manual stop and scoped permission | ✅ Confirmed stop passed with a simulated EC2 response. Live IAM simulation allowed only the configured instance, and cancelling kept it running. |
-| JSON discovery, authenticated status and stop confirmation | ✅ Live discovery listed all three actions, uptime matched Linux, and an unconfirmed stop returned `400`. |
+| JSON discovery, authenticated status and stop confirmation | ✅ Live discovery listed status, wake, reset, and stop. Uptime matched Linux. A missing or conflicting form confirmation returned `400`. The confirmed form and JSON stop paths passed in tests with simulated EC2 responses. |
 | `ec2_up.py` end to end against a fake wake page and fake SSH server: wake, wait and connect; fast path with no wake page call; wrong PIN message | ✅ Passed |
 | Services allowed on the AWS Free plan | ✅ Confirmed from AWS docs |
 | Live run on a real account (Ubuntu 24.04, m7i-flex.large, Sydney), deployed by a fresh AI agent from this repository through an AWS MCP server | ✅ Passed |

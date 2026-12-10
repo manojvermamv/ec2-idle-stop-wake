@@ -33,14 +33,14 @@ flowchart TB
         SCH["⏰ Work-hours start<br/>EventBridge Scheduler (optional)"]
         SNS["✉️ Warning and stopped emails<br/>SNS"]
         CW["🧯 Backup alarm, optional<br/>CloudWatch"]
-        SSM["⏱️ Linux uptime<br/>Systems Manager"]
+        SSM["⏱️ Guest status and timer reset<br/>Systems Manager"]
     end
     subgraph Box["🖥️ Your EC2 instance"]
         TIMER["⏱️ Timer, every minute"] --> PY["ec2_idle.py"]
     end
     URL -->|status, start, manual stop| Box
-    URL -->|read uptime| SSM
-    SSM -->|read /proc/uptime| Box
+    URL -->|read guest status or queue reset| SSM
+    SSM -->|read uptime and timer status, or queue reset| Box
     SCH -->|start| Box
     PY -->|send warning| SNS
     PY -->|stop itself| Box
@@ -50,7 +50,7 @@ flowchart TB
 | Piece | Lives in | Runs when | Allowed to |
 |---|---|---|---|
 | Idle timer (`ec2_idle.py`) | The instance | Every minute, starting 5 minutes after boot | Stop **its own** instance and send **its own** emails (one warning, one "stopped", and one short monthly "still working" note) |
-| Wake page and API (`wake_ec2.py`) | AWS Lambda | You open the page or call the API | Describe EC2 and, after PIN validation, start or stop **this** instance and read its uptime. DynamoDB tracks wrong PINs. |
+| Wake page and API (`wake_ec2.py`) | AWS Lambda | You open the page or call the API | After PIN validation, read EC2 and guest status, start or stop **this** instance, or request a timer reset. DynamoDB tracks wrong PINs. |
 | Work-hours start | AWS EventBridge Scheduler | On your timetable | Start **this** instance |
 | Backup alarm (optional, off by default) | AWS CloudWatch | CPU stays under 3% for the hours you chose while running | Email you |
 | SSH helper (`ec2_up.py`) | Your computer, optional | You run `ssh` | Try the address first. If it doesn't answer, ask the wake page to start the instance, wait, then connect. |
@@ -78,6 +78,7 @@ stateDiagram-v2
 **Safety rules**
 - ❓ **When an activity check reports an error, it stays on.** The error restarts the idle clock.
 - ⏱️ **Long gaps restart the clock.** Checks delayed by a busy host still count. Two checks more than 5 minutes apart (after a pause, for example) start the count over.
+- 🔁 **A reset starts a fresh idle window.** The timer looks for a queued reset at the start of its check and again before sending a stop. A reset cannot cancel a stop the timer already sent to AWS.
 - ✉️ **The idle stop allows time after the warning step.** With the defaults, the timer waits at least 15 minutes after that step, including when the email is skipped.
 - 🧯 **Email trouble can't block the stop.** After 3 failed emails in a row, it stops without one. The "stopped" email is sent after the stop request, so it can never delay it.
 - 📬 **Quiet inbox.** At most one warning email per hour, even if you connect and disconnect several times, and one "stopped" email per stop.
@@ -166,16 +167,18 @@ sequenceDiagram
 |---|---|---|
 | A browser | The wake page, which shows each step as it happens | The page keeps checking by itself |
 | A terminal (`curl -d …`) | Easy-to-read text | Up to 2 minutes |
-| Code (JSON) | Status, wake or stop response | Only wake accepts a wait time, up to 150 seconds |
+| Code (JSON) | Status, wake, timer reset, or stop response | Only wake accepts a wait time, up to 150 seconds |
 | `GET` with `Accept: application/json` | The API actions and response fields | – |
 | `curl <WAKE_URL>` with nothing else | Instructions | – |
 | The schedule | Starts the instance directly through EC2 | – |
 
-**Check status** returns the EC2 state and available addresses. `ready` means EC2 is running and has an address. The optional SSH helper attempts a TCP connection before handing it to SSH. When the running instance is online in Systems Manager, the Lambda uses a fixed command document to read `/proc/uptime`.
+**Check status** returns the EC2 state and available addresses. `ready` means EC2 is running and has an address. The optional SSH helper attempts a TCP connection before handing it to SSH. When the running guest is online in Systems Manager, one fixed command reads its uptime and latest idle timer status. The timer publishes its estimate using the same deadline as its stop decision, including the wait after the warning. A reading older than 150 seconds is shown as unavailable.
+
+The **Auto-stop** card briefly shows **Reset requested** after the host queues a reset. The next timer check applies it. A PIN-protected `reset` request uses the same Systems Manager document and returns `202` when the host confirms it queued the reset.
 
 After EC2 accepts a start, the browser and SSH helper follow up with status checks. A brief stale `stopped` reply can occur just after acceptance. The clients confirm it before ending the wait. A later start takes a fresh wake request.
 
-**Stop instance** appears while EC2 is running. The page prompts for confirmation, and the JSON API requires `confirm: true`. The Lambda requests a graceful stop for the configured instance. This manual action takes effect regardless of idle activity. See the [JSON requests](RUNBOOK.md#-wake-from-a-terminal-or-code).
+**Stop instance** appears while EC2 is running. The page prompts for confirmation. Send `confirm: true` in JSON or `confirm=true` in terminal form requests. This manual action takes effect regardless of idle activity. See the [command reference](RUNBOOK.md#-wake-from-a-terminal-or-code).
 
 ---
 
@@ -183,7 +186,7 @@ After EC2 accepts a start, the browser and SSH helper follow up with status chec
 
 | Choice | Why | Not chosen |
 |---|---|---|
-| A public endpoint with PIN-protected actions | A valid PIN lets the caller start or stop EC2 and see status and connection details. SSH and Session Manager use their own credentials. | AWS-signed requests that need AWS credentials. |
+| A public endpoint with PIN-protected actions | A valid PIN lets the caller start or stop EC2, see status and connection details, and reset the idle timer. SSH and Session Manager use their own credentials. | AWS-signed requests that need AWS credentials. |
 | Five wrong tries lock the page for 15 minutes | A shared DynamoDB counter limits guesses. The page denies requests if the counter is unavailable. | Per-user accounts or IP-based limits. |
 | Recovery uses your AWS sign-in, not a second secret | If the PIN is forgotten or the page is locked, you clear the lock (the stack's **ClearLockCommand** output deletes the counter) or set a new PIN by updating the stack. Both need AWS account access, which already guards everything else. The PIN is never read back, and the lock stays at 5 tries for 15 minutes. | An emailed reset link or a recovery code. Those add a way in for anyone who gets the email or loses the code. |
 | CloudFormation masks the PIN parameter | The Lambda reads it from its environment. Access to Lambda configuration must be restricted. | A separate secret store. |

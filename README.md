@@ -30,8 +30,8 @@ Your EC2 instance (a computer you rent from AWS) turns itself off when you stop 
 | | Feature | What it means for you |
 |---|---|---|
 | 💤 | **Stops by itself** | A tiny timer inside the instance checks every minute and stops it after 45 idle minutes. It's lightweight enough for the smallest instance and stays out of the way of heavy workloads. No other machine is involved. |
-| 🌐 | **Wake page** | Enter your PIN to wake the instance or check its state, uptime and IP address. Copy the SSH command, or choose **Stop instance** and confirm to stop it. The eye button shows or hides the PIN. |
-| ⌨️ | **Terminal and JSON API** | Use a terminal to wake and wait, or call the PIN-protected JSON API from scripts and AI agents for status, wake and stop. See the [Runbook](RUNBOOK.md#-wake-from-a-terminal-or-code). |
+| 🌐 | **Wake page** | Enter your PIN to wake the instance or check its state and IP address. When the host reports its timer status, you can see the estimated time left and confirm a reset from the **Auto-stop** card. The page also shows uptime, a copyable SSH command, and a confirmed **Stop instance** action. |
+| ⌨️ | **Terminal and JSON API** | Use a terminal or the PIN-protected JSON API from scripts and AI agents to check status, wake, reset the idle timer, or stop the instance. See the [Runbook](RUNBOOK.md#-wake-from-a-terminal-or-code). |
 | ⏰ | **Work-hours start** (optional) | It starts on a timetable you choose, for example 9:00 on weekdays. |
 | 🛡️ | **Protects your work** | SSH connections, including those from editors, and Session Manager keep it awake. For work that continues after you disconnect, use the optional `--watch` check for recognised tools, a Linux idle lock, or your own workload check. |
 | 🧯 | **Safe by design** | Random internet traffic can't keep it awake, a broken email can't stop it from stopping, and an optional backup alarm can tell you if the timer ever stops working. |
@@ -116,14 +116,14 @@ Follow AGENT_SETUP.md at https://github.com/manojvermamv/ec2-idle-stop-wake up t
 flowchart LR
     You["🧑 You, on any device"] -->|"enter PIN"| Page["🌐 Wake page and API<br/>(runs in AWS)"]
     Clock["⏰ Work-hours schedule<br/>(runs in AWS)"] -->|"start"| EC2
-    Page -->|"check, start or stop"| EC2["🖥️ Your EC2 instance"]
+    Page -->|"check, start, stop or reset idle timer"| EC2["🖥️ Your EC2 instance"]
     EC2 -->|"idle 30 min: email"| You
     EC2 -->|"idle 45 min: stops itself"| EC2
 ```
 
 - ☁️ **Waking** happens in AWS, so it works even when your computer is off.
 - 💤 **Automatic stopping** runs inside the instance. The page and API also support a confirmed manual stop.
-- ⏱️ **Uptime** comes from the Linux guest when it is online in AWS Systems Manager.
+- ⏱️ **Uptime and auto-stop status** come from the Linux guest when it is online in AWS Systems Manager. Select **Check status** to refresh the estimate.
 - 🔌 **Ready** means EC2 is running and has an IP address. The optional SSH helper also checks that the SSH port answers before connecting.
 - 📖 **Details:** the full picture, with the reasons behind each choice, is in **[WORKFLOW.md](WORKFLOW.md)**.
 
@@ -188,10 +188,10 @@ Want a safety net? You can get an email if your AWS bill goes over a number you 
 
 ## 🔐 Is it safe?
 
-- 🔑 **Use a long, random PIN.** A valid PIN lets someone start or stop the instance and view its state and connection details, including IP addresses. SSH and Session Manager require their own credentials.
+- 🔑 **Use a long, random PIN.** A valid PIN lets someone start or stop the instance, reset its idle timer, and see state and connection details. SSH and Session Manager require their own credentials.
 - 🔒 **Wrong guesses lock the page.** Five wrong PINs lock it for 15 minutes, including for you. The page denies requests when it cannot check the lock. You can still start the instance from the EC2 console or clear the lock from your AWS account. See [locked out or forgot your PIN](RUNBOOK.md#-locked-out-or-forgot-the-pin).
 - 🤫 **CloudFormation masks the PIN in stack parameters.** The function reads it from a Lambda environment variable. Restrict who can read the function configuration. A saved browser PIN or a one-tap bookmark contains the PIN, so use those options only on a device you control.
-- 🧩 **AWS permissions are scoped by action.** The wake Lambda can start or stop the configured instance and request its uptime using a fixed Systems Manager document. The idle timer can stop its own instance.
+- 🧩 **AWS permissions are scoped to this instance.** The wake Lambda can start or stop it and uses a fixed Systems Manager document to read guest status or request a timer reset. The idle timer can stop its own instance.
 - 🤖 **AI agents need your yes for every change.** Reading the docs gives them no permission. See the [agent rules](AGENT_SETUP.md#-step-0-rules-for-the-agent).
 - 🚪 **Tip:** limit who can reach your instance's SSH port to your own IP address. The discovery check warns you if it's open to everyone.
 

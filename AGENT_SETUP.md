@@ -216,7 +216,7 @@ Expect:   a first test cycle sends 3 emails: setup test, one warning, one "stopp
 3. **Wait.** Poll `cloudformation:DescribeStacks` every 15 to 30 seconds until `CREATE_COMPLETE` or `UPDATE_COMPLETE`. Some MCP servers return before a long call finishes. If a call seems to hang, poll its task (for example `get_tasks`) or re-query the stack instead of sending it again. On `ROLLBACK_*`, read `DescribeStackEvents` for `ResourceStatusReason`, report it, and don't retry by yourself.
 4. **Outputs.** Read them from `DescribeStacks` → `Stacks[0].Outputs`.
 5. **Attach the role.** `ec2:AssociateIamInstanceProfile` with `InstanceId` and `IamInstanceProfile={"Name": "<profile from AttachRoleCommand>"}`. Check first with `DescribeIamInstanceProfileAssociations` that nothing is attached already.
-6. **Check the wake page.** `lambda:GetFunctionUrlConfig` should show `AuthType NONE`. An HTTPS `GET` with `Accept: application/json` returns the API guide. Status, wake and stop for the actual instance require a PIN in the JSON request body.
+6. **Check the wake page.** `lambda:GetFunctionUrlConfig` should show `AuthType NONE`. An HTTPS `GET` with `Accept: application/json` returns the API guide. Status, wake, idle timer reset, and stop for the actual instance require a PIN in the request body.
 
 </details>
 
@@ -229,6 +229,8 @@ Expect:   a first test cycle sends 3 emails: setup test, one warning, one "stopp
 | Wake page answers | – | Open **WakePageUrl** and send a separate `GET` with `Accept: application/json` | Browser page and JSON action list |
 | PIN works | – | The user selects **Check status**, or uses the JSON `status` action with their secret | EC2 state and connection details |
 | Uptime, if enabled | – | While running, compare **Uptime** or `uptimeSeconds` with `/proc/uptime` on the guest | Time since Linux boot matches at the time of the check |
+| Auto-stop status | – | With the guest online in Systems Manager, select **Check status** or use JSON `status` | **Auto-stop** shows the host's estimate or a state such as **On hold** |
+| Timer reset confirmation | – | Open the **Auto-stop** reset prompt and cancel it | The page sends no reset |
 | Manual stop confirmation | – | From **Check status**, open the **Stop instance** prompt and cancel it | EC2 stays running |
 | Instance check | – | [TESTING Level 4](TESTING.md#-level-4-instance-check) | `All checks passed.` |
 | Timer is on | – | `systemctl list-timers ec2-idle.timer --no-pager` | Next run within 1 minute |
@@ -244,7 +246,7 @@ Finish with this. Show real values in chat only, never in repo files.
 DONE: EC2 idle stop and wake
 Wake page:      <WAKE_URL>  (bookmark it; your PIN is in your password manager)
 Terminal wake:  curl -d pin=<PIN> -d action=wake <WAKE_URL>
-JSON API:       same URL (status, wake, confirmed stop). PIN from secret storage.
+JSON API:       same URL (status, wake, timer reset, confirmed stop). PIN from secret storage.
 Auto-stop:      warn at <W> min, stop at <S> min; long-job check: <WATCH GROUPS and/or PATH | none>
 Schedule:       <CRON|TIME_ZONE | off>     IP: <FIXED_IP | changes each start>
 Email:          <EMAIL | none> (confirmed: yes/no)

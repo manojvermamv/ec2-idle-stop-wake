@@ -703,6 +703,13 @@ def stop_marker(state):
     return {"stop_requested": state["stop_requested"]} if "stop_requested" in state else {}
 
 
+def stop_deadline(cfg, state):
+    warning = state.get("warned")
+    if warning is None:
+        warning = state["since"] + cfg.warn
+    return max(state["since"] + cfg.stop, warning + cfg.stop - cfg.warn)
+
+
 def record(path, state):
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(state), encoding="utf-8")
@@ -943,6 +950,12 @@ def watch(cfg, state_path, health_path=None):
     before = load(state_path)
     first_busy = []
 
+    def report_status(kind, deadline=None):
+        status = {"state": kind, "checked": time.monotonic()}
+        if deadline is not None:
+            status["deadline"] = deadline
+        save(state_path.with_name("status.json"), status)
+
     def activity(scheduled):
         watched = (lambda: watch_busy(cfg, cpu_path, scheduled=scheduled,
                                       first_busy=first_busy)) if cfg.watch else None
@@ -951,6 +964,7 @@ def watch(cfg, state_path, health_path=None):
             return busy_reason(cfg.probe, watched=watched, lock_hours=cfg.watch_max,
                                last_tick=last_tick, final_check=not scheduled)
         except (OSError, subprocess.SubprocessError, RuntimeError):
+            report_status("unavailable")
             record(state_path, stop_marker(before))
             raise
 
@@ -961,12 +975,24 @@ def watch(cfg, state_path, health_path=None):
             record(emails_path, emails)
         record(state_path, {})
 
+    def consume_reset():
+        try:
+            state_path.with_name("reset-request").unlink()
+        except FileNotFoundError:
+            return False
+        reset_idle()
+        print("Idle clock reset from the wake page or API.")
+        return True
+
+    if consume_reset():
+        before = {}
     ssh_since = time.monotonic()
     busy = activity(scheduled=True)
     now = time.monotonic()
     state = advance(before, now, busy)
     if busy:
         reset_idle()
+        report_status("held")
         print(f"Busy ({busy}). Idle clock reset.")
         return
 
@@ -986,16 +1012,24 @@ def watch(cfg, state_path, health_path=None):
                 ctx = watch_context(cfg)
             except (OSError, RuntimeError, ValueError, KeyError) as error:
                 context_error = error
-        send_warning(cfg, ctx, state, emails, emails_path, state_path, context_error)
+        try:
+            send_warning(cfg, ctx, state, emails, emails_path, state_path, context_error)
+        except (OSError, RuntimeError, ValueError, KeyError):
+            report_status("checking")
+            raise
         state["warned"] = time.monotonic()
         record(state_path, state)
 
     requested = state.get("stop_requested")
-    if (elapsed < cfg.stop or state.get("warned") is None
-            or now - state["warned"] < cfg.stop - cfg.warn
-            or (requested is not None and now - requested < STOP_RETRY_SECONDS)):
+    deadline = stop_deadline(cfg, state)
+    if requested is not None and now - requested < STOP_RETRY_SECONDS:
+        report_status("stopping")
+        return
+    if state.get("warned") is None or now < deadline:
+        report_status("idle", deadline)
         return
     if first_busy:
+        report_status("held")
         print(f"Possible work ({first_busy[0]}). Waiting for the next scheduled check.")
         return
     if ctx is None:
@@ -1003,19 +1037,30 @@ def watch(cfg, state_path, health_path=None):
     busy = activity(scheduled=False)
     if busy:
         reset_idle()
+        report_status("held")
         print(f"Busy ({busy}) on final check. Idle clock reset.")
         return
     if first_busy:
+        report_status("held")
         print(f"Possible work ({first_busy[0]}) on final check. Waiting for the next scheduled check.")
+        return
+    if consume_reset():
+        record(state_path, advance({}, time.monotonic(), False))
+        report_status("reset")
         return
 
     if cfg.dry_run:
         print("DRY RUN: Would request EC2 StopInstances.")
     else:
-        stop_instance(ctx)
+        try:
+            stop_instance(ctx)
+        except (OSError, RuntimeError, ValueError, KeyError):
+            report_status("checking")
+            raise
         print("Requested EC2 StopInstances.")
     state["stop_requested"] = now
     record(state_path, state)
+    report_status("stopping")
     if requested is None:
         try:
             count_stop(health_path)
