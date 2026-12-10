@@ -270,6 +270,24 @@ class GuestReleaseTests(unittest.TestCase):
 
 
 class InstallerReleaseTests(unittest.TestCase):
+    def test_install_report_checks_the_effective_timer_mode(self):
+        source = Path(__file__).resolve().parent
+        script = (source / "install_guest.sh").read_text(encoding="utf-8")
+        report = script.rsplit("installing=0\n", 1)[1]
+        command = "ExecStart={ argv[]=/usr/bin/python3 /usr/local/sbin/ec2_idle.py"
+        for settings, expected in (
+                (command + " --dry-run /run/ec2-idle/dry-run ; }\nIPAddressDeny=0.0.0.0/0 ::/0",
+                 "Automatic shutdown is off"),
+                (command + " ; }\nIPAddressDeny=0.0.0.0/0 ::/0", "outbound network restrictions"),
+                (command + " ; }\nIPAddressDeny=", "Timer mode: live.")):
+            with self.subTest(expected=expected):
+                result = subprocess.run(["bash", "-c", '''
+root() { printf '%s' "$settings"; }
+warn=30 stop=45 topic= wake_url= watch= monthly=off warn_email_gap=60 settings=$1
+''' + report, "_", settings], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    universal_newlines=True, check=True)
+                self.assertIn(expected, result.stdout)
+
     def test_reinstall_preserves_warning_settings(self):
         source = Path(__file__).resolve().parent
         script = (source / "install_guest.sh").read_text(encoding="utf-8")

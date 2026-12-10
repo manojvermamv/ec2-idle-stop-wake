@@ -36,3 +36,9 @@ Use the existing guide and review as references. Add no temporary test data, con
 - Local regressions covered a newly seen agent at the shutdown deadline, a short SSH login during a timer check, and a journal timeout. A real loopback SSH login timed to finish during the final workload probe reset the clock in a network-blocked dry-run service.
 - A separate idle dry run confirmed that a quiet host still logs that it would stop. The updated installed timer remains in dry-run mode.
 - The wake page, API, and SSH helper tests simulated delayed AWS status updates and confirmed that an accepted wake does not send a second start request. The live AWS stack was not updated or tested with a real start or stop.
+
+## Returning the host to live mode
+
+- On December 10, the overnight journal showed simulated stop decisions and no real stop requests on that boot. The release test override was still in effect.
+- The override was removed from the active service. The guest started a fresh idle countdown and completed its next scheduled check in live mode. The installed guest matches the follow-up source, and the AWS permission-only stop check passed.
+- The install summary now reports a retained dry-run override or an outbound network block. A healthy scheduled timer alone does not confirm that it can stop an instance.

@@ -341,6 +341,17 @@ root systemctl restart ec2-idle.timer
 installing=0
 echo
 echo "Installed. Warning at $warn idle minutes, stop at $stop."
+if ! service_properties=$(root systemctl show -p ExecStart -p IPAddressDeny ec2-idle.service); then
+    echo "Timer mode could not be checked. Inspect the service command with systemctl cat ec2-idle.service."
+elif [[ $service_properties == *" --dry-run "* ]]; then
+    echo "Timer mode: dry run. Automatic shutdown is off until the test override is removed."
+elif [[ $service_properties == *"0.0.0.0/0"* || $service_properties == *"::/0"* ]]; then
+    echo "Timer mode: check the service's outbound network restrictions before relying on automatic shutdown."
+elif [[ $service_properties == *"ExecStart="*"/usr/local/sbin/ec2_idle.py"* ]]; then
+    echo "Timer mode: live."
+else
+    echo "Timer mode is unclear. Inspect the service command with systemctl cat ec2-idle.service."
+fi
 echo "Emails: one warning (minimum $warn_email_gap minutes between warnings), then one 'stopped' email${wake_url:+ with your wake page link}."
 if [[ -n $topic && $monthly == on ]]; then
     echo "Monthly note: one short 'still working' email a month while the instance runs (turn off with --monthly-email off)."
