@@ -152,6 +152,13 @@ None of these need anything installed.
 | Idle times on a running instance | On the instance: run the installer again with `--warn` and `--stop`. (The stack's `WarnMinutes` and `StopMinutes` only fill in the install command.) | Within 1 minute |
 | New PIN (or you forgot it) | CloudFormation → `ec2-idle` → **Update → Use existing template**, then change `WakePin`. More in [locked out or forgot the PIN](#-locked-out-or-forgot-the-pin). | After the update. The old PIN stops working. |
 
+### Update the project
+
+1. Pick a version from [GitHub Releases](https://github.com/manojvermamv/ec2-idle-stop-wake/releases). Download its `ec2-idle-stack.yaml` and source archive.
+2. In CloudFormation, update the existing stack with that template. Keep your settings, including the PIN. Review the proposed changes. After **UPDATE_COMPLETE**, open **WakePageUrl** and check status with your PIN.
+3. On the instance, unpack the same version, go into its `src` folder, and run `bash install_guest.sh`. The installer keeps the existing guest settings unless you supply replacements. If the wake address changed, pass the new one using the installer's wake URL option listed in [SETUP.md](SETUP.md#step-4-install-the-idle-timer-on-the-instance).
+4. Check the installer's **Timer mode** line. For real automatic stopping it should say **live**. If it says **dry run** or reports a network restriction, use the [troubleshooting steps](#-fix-a-problem) to check for a leftover test override.
+
 ---
 
 ## 🔧 Fix a problem
@@ -218,7 +225,7 @@ If emails keep failing, the instance still stops after 3 tries, so it doesn't ru
 |---|---|
 | `error: Wrong PIN. 4 tries left before a 15-minute lock.` | Check your password manager. After 5 wrong tries the page locks for 15 minutes. |
 | `error: Too many wrong PIN tries` | Wait the time it says (up to 15 minutes), then use the right PIN. The lock ends by itself. It's shared by everyone, so someone else's wrong guesses can lock you out too. If you can't wait, [clear the lock](#-locked-out-or-forgot-the-pin) or start the instance from the EC2 console. If you forgot the PIN, [set a new one](#-locked-out-or-forgot-the-pin). |
-| It shows `pending`, then back to `stopped` | Check the reason in the EC2 console. If your disk uses your own encryption key, set `EbsKmsKeyArn` in the stack. A capacity shortage usually clears on retry. |
+| It shows `pending`, then back to `stopped` | Check the reason in the EC2 console before starting again. If your disks use your own encryption keys, check `EbsKmsKeyArn` and `EbsKmsKeyArns` in the stack. |
 | **Uptime** shows **Unavailable** | In Systems Manager, verify the instance is online as a managed node. Check its SSM agent and instance role ([Setup Step 2](SETUP.md#step-2-create-the-aws-pieces)). |
 | Stop returns `502` | Check EC2 stop protection, the Lambda role's `ec2:StopInstances` permission for this instance, and any AWS Organizations controls that apply to it. |
 | `409` during a transition | Check status again. If the instance remains stuck, check its state and events in the EC2 console. |

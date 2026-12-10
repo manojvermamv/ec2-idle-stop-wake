@@ -1,6 +1,6 @@
 # EC2 Idle Stop and Wake
 
-**Pay for your cloud computer only while you use it.**
+**Stop your EC2 instance when it's idle and wake it when you need it.**
 
 Your EC2 instance (a computer you rent from AWS) turns itself off when you stop working, and it turns back on with one tap from any browser, phone or terminal. You set it up once, and nothing has to keep running on your own computer.
 
@@ -8,7 +8,7 @@ Your EC2 instance (a computer you rent from AWS) turns itself off when you stop 
 
 > [!TIP]
 > **In short**
-> - **Stops by itself.** After 45 quiet minutes, with one warning email at 30 and one "stopped" email that includes your wake link. (An instance nobody uses stops about 50 minutes after it starts, because the first check runs 5 minutes after boot.)
+> - **Stops by itself.** The default is 45 idle minutes. If you set up email, you can get a warning at 30 minutes and a "stopped" message with your wake link. The first idle check runs about 5 minutes after boot.
 > - **Wakes from anywhere.** A PIN-protected page, a terminal command, or an optional schedule.
 > - **Saves money.** About two-thirds less than leaving it on all the time, for a typical weekday routine.
 
@@ -19,9 +19,9 @@ Your EC2 instance (a computer you rent from AWS) turns itself off when you stop 
 | When | What happens | What you do |
 |---|---|---|
 | 🌅 Morning | The instance starts, from your schedule or when you tap **Wake** on your bookmarked page. | Open your editor or terminal and connect as usual. |
-| 💻 While working | Your open connection keeps it running. | Nothing. |
-| ✉️ You finish | 30 minutes later you get **one** email: "will stop in 15 minutes". | Nothing, or reconnect to keep it running. |
-| 💤 45 minutes later | It stops, and you get **one** "has stopped" email with your wake page link. Your files stay saved on its disk. | Nothing. You only pay for storage now (and for a fixed IP, if you chose one). Tap the link when you need it again. |
+| 💻 While working | An authenticated SSH or Session Manager connection keeps it running, even while you're waiting for a quiet command to finish. | Leave the connection open while you work. |
+| ✉️ After about 30 idle minutes | If you set up email, the timer can send a warning. | Reconnect if you still need the instance. |
+| 💤 After about 45 idle minutes | It requests a stop. Your files on EBS (the persistent disk) stay saved. | Use the wake page when you need it again. |
 
 ---
 
@@ -33,9 +33,11 @@ Your EC2 instance (a computer you rent from AWS) turns itself off when you stop 
 | 🌐 | **Wake page** | Enter your PIN to wake the instance or check its state, uptime and IP address. Copy the SSH command, or choose **Stop instance** and confirm to stop it. The eye button shows or hides the PIN. |
 | ⌨️ | **Terminal and JSON API** | Use a terminal to wake and wait, or call the PIN-protected JSON API from scripts and AI agents for status, wake and stop. See the [Runbook](RUNBOOK.md#-wake-from-a-terminal-or-code). |
 | ⏰ | **Work-hours start** (optional) | It starts on a timetable you choose, for example 9:00 on weekdays. |
-| 🛡️ | **Protects your work** | Open connections (SSH, VS Code, Cursor and others) keep it awake. You can also keep it awake for long builds, AI agents and training runs that carry on after you disconnect, with one option (`--watch`), your own check, or the standard Linux idle lock (`systemd-inhibit`). |
+| 🛡️ | **Protects your work** | SSH connections, including those from editors, and Session Manager keep it awake. For work that continues after you disconnect, use the optional `--watch` check for recognised tools, a Linux idle lock, or your own workload check. |
 | 🧯 | **Safe by design** | Random internet traffic can't keep it awake, a broken email can't stop it from stopping, and an optional backup alarm can tell you if the timer ever stops working. |
-| 💾 | **Nothing is lost** | Stopping is like shutting a laptop lid. Your files, programs and settings stay on the disk. |
+| 💾 | **Keeps files on EBS** | Stopping ends running programs. Files and settings saved on EBS are available when the instance starts again. |
+
+`--watch` uses process names and activity. It can miss an unrecognised AI tool or an agent waiting quietly after you disconnect. A brief successful SSH login resets the clock when the system log records it, even if you disconnect before the next check. See [what counts as in use](WORKFLOW.md#what-counts-as-in-use) for details.
 
 This is what the terminal wake looks like:
 
@@ -73,13 +75,15 @@ Email trouble never blocks the stop, so a broken email setup can't leave the ins
 
 ## 🚀 Get started
 
-Choose one way. All three end with the same setup.
+Set it up yourself, ask an assistant to help, or check your account first.
 
 | Way | Good for | Time |
 |---|---|---|
 | 🤖 **[Let an AI agent do it](#-let-an-ai-agent-do-it)** | You use Claude Code, Codex, Cursor or a similar assistant. It asks before every step. | About 10 min |
 | 🧭 **[Follow the guide yourself](SETUP.md)** | You'd rather click through the AWS console. Every step is explained. | About 15 min |
 | 🔍 **[Just check my account first](SETUP.md#step-0-plan-your-setup)** | You want to see what you have before deciding. It changes nothing. | About 2 min |
+
+For a versioned download, use the [latest GitHub release](https://github.com/manojvermamv/ec2-idle-stop-wake/releases/latest). To update an existing installation, follow [Update the project](RUNBOOK.md#update-the-project).
 
 ### 🤖 Let an AI agent do it
 
@@ -120,6 +124,7 @@ flowchart LR
 - ☁️ **Waking** happens in AWS, so it works even when your computer is off.
 - 💤 **Automatic stopping** runs inside the instance. The page and API also support a confirmed manual stop.
 - ⏱️ **Uptime** comes from the Linux guest when it is online in AWS Systems Manager.
+- 🔌 **Ready** means EC2 is running and has an IP address. The optional SSH helper also checks that the SSH port answers before connecting.
 - 📖 **Details:** the full picture, with the reasons behind each choice, is in **[WORKFLOW.md](WORKFLOW.md)**.
 
 ---
@@ -202,6 +207,20 @@ Want a safety net? You can get an email if your AWS bill goes over a number you 
 
 🚫 **Not supported:** Windows and Mac instances, instances with no systemd (Alpine, containers, Bottlerocket), instance-store root disks, members of an Auto Scaling group, and non-persistent Spot Instances. The setup check flags these before anything is changed.
 
+### Supported stack setups
+
+Each CloudFormation stack manages one existing EC2 instance in the same AWS Region. Use the same template for these setups:
+
+| Your setup | What to choose |
+|---|---|
+| Instance with no AWS role | Leave `InstanceRoleName` empty. The stack creates a guest role and shows the command to attach it. |
+| Instance with an existing AWS role | Set `InstanceRoleName`. The stack adds the guest permissions to that role. |
+| Session Manager access | Set `EnableSessionManager=yes` with a stack-created role. With an existing role, grant Systems Manager access separately. |
+| EBS disks encrypted with your own AWS KMS keys | Set `EbsKmsKeyArn` and use `EbsKmsKeyArns` for additional key ARNs in the instance's Region. Both fields accept multi-Region key ARNs. |
+| Optional extras | Add email, a work-hours start schedule, or a backup alarm. The backup alarm needs an email address. |
+
+Run the read-only [setup check](SETUP.md#step-0-plan-your-setup) to check for stop protection, local disks, and connection or permissions issues before deploying.
+
 ### Which systems have been tested?
 
 | Level | Systems |
@@ -210,7 +229,7 @@ Want a safety net? You can get an email if your AWS bill goes over a number you 
 | Installer and unit tests pass in CI containers (x86_64) | Ubuntu 20.04, 22.04, 24.04 and 26.04. Debian 12 and 13. Amazon Linux 2 and 2023. Rocky, AlmaLinux and Oracle Linux 8 and 9 (AlmaLinux also 10). CentOS Stream 9. Fedora (latest). openSUSE Leap 15.6. Arch Linux (latest) |
 | Same, on arm64 (Graviton) | Ubuntu 24.04, Debian 13, Amazon Linux 2023, Rocky Linux 9 |
 | Python versions tested | 3.6 to 3.14 |
-| Not covered | Debian 11 (its package servers are retired), everything else. Other systemd Linux systems should work, but nobody has checked. |
+| Outside the CI matrix | Debian 11 and other Linux versions or architectures. |
 
 The CI containers have no systemd, so they prove the installer finds Python and the code runs on each system's own Python. They can't prove the timer starts, or that the instance stops. Only the real Ubuntu test showed that. The full list and results are in [TESTING.md](TESTING.md#-automatic-checks-ci).
 
@@ -220,7 +239,7 @@ The CI containers have no systemd, so they prove the installer finds Python and 
 | Term | Meaning |
 |---|---|
 | **EC2 instance** | A computer you rent from AWS. |
-| **Stop vs terminate** | *Stop* is like shutting a laptop, and your disk is kept. *Terminate* deletes the instance. This project only ever stops. |
+| **Stop vs terminate** | *Stop* shuts the instance down and keeps its EBS disks. *Terminate* deletes the instance. This project only requests stops. |
 | **EBS** | The instance's disk. It keeps your files while the instance is stopped. |
 | **Elastic IP** | A fixed internet address. Optional. |
 | **CloudShell** | A terminal inside the AWS console that's already signed in. |

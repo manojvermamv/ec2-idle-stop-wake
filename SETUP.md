@@ -276,6 +276,7 @@ OK    Test email accepted by SNS. Confirm the subscription email if you have not
 All checks passed.
 
 Installed. Warning at 30 idle minutes, stop at 45.
+Timer mode: live.
 Emails: one warning (at most one per hour), then one 'stopped' email with your wake page link.
 Monthly note: one short 'still working' email a month while the instance runs (turn off with --monthly-email off).
 Logs: sudo journalctl -u ec2-idle.service -b -n 30 --no-pager
@@ -287,7 +288,7 @@ The test email line appears only on the first install or when the email topic ch
 > If any line says **FAIL**, nothing was switched on. The line tells you what to fix. Fix it, then run the same command again.
 > - **Role** errors right after Step 3: wait a minute, then try again.
 
-**Double-check it's installed:** `systemctl list-timers ec2-idle.timer --no-pager` shows one timer. If it says **0 timers listed**, the install didn't happen on this instance.
+**Double-check it's installed:** `systemctl list-timers ec2-idle.timer --no-pager` shows one timer. The installer should also say **Timer mode: live** if you expect real shutdowns. Use the [Runbook](RUNBOOK.md#-fix-a-problem) if the timer is missing or still in test mode.
 
 <details>
 <summary>Keep long jobs running after you disconnect</summary>
@@ -305,7 +306,7 @@ Leave the list out (`--watch` on its own) to watch all three. It is **off unless
 | Group | What keeps the instance on |
 |---|---|
 | `builds` | `make`, `cmake`, `ninja`, `cargo build`, `npm`, `yarn` or `pnpm` (install, ci, add, or run build), `pip install`, `docker build` and `docker buildx build` |
-| `agents` | `claude`, `codex` and `aider`, but **only while they are busy**. A newly started agent counts once, and after that only while it keeps using processor time between two checks, so an agent left open and idle does not keep the instance on. An agent running as a server that waits for requests (`codex remote-control`, `codex app-server`, `claude mcp serve` and similar) counts only while it is busy two checks in a row. That is a request being worked on. A single busy minute is the server's own background noise. |
+| `agents` | Recognises `claude`, `codex` and `aider`. A newly started command counts once. Later it counts while it uses enough processor time between checks. A recognised server needs two busy checks in a row to reset the timer. A first sign of server activity at the stop deadline delays the stop until the next check. |
 | `training` | A `python` program whose script or module name has the word `train`, `fit` or `finetune` in it, for example `python train.py` or `python -m trainer.main` |
 
 Good to know:

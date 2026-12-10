@@ -173,6 +173,8 @@ sequenceDiagram
 
 **Check status** returns the EC2 state and available addresses. `ready` means EC2 is running and has an address. The optional SSH helper attempts a TCP connection before handing it to SSH. When the running instance is online in Systems Manager, the Lambda uses a fixed command document to read `/proc/uptime`.
 
+After EC2 accepts a start, the browser and SSH helper follow up with status checks. A brief stale `stopped` reply can occur just after acceptance. The clients confirm it before ending the wait. A later start takes a fresh wake request.
+
 **Stop instance** appears while EC2 is running. The page prompts for confirmation, and the JSON API requires `confirm: true`. The Lambda requests a graceful stop for the configured instance. This manual action takes effect regardless of idle activity. See the [JSON requests](RUNBOOK.md#-wake-from-a-terminal-or-code).
 
 ---

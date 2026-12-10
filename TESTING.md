@@ -191,8 +191,9 @@ Edit the raw HTML, CSS, and JavaScript in the `PAGE` block of [wake_ec2.py](src/
 | `temp_ssh.sh` after the review fixes (refused revoke, unreadable list, closing only one port) against a simulated AWS CLI | ✅ Passed |
 | `discover.sh` with every read denied: reports "UNKNOWN" and "COULD NOT CHECK" instead of "fine" | ✅ Passed (simulated AWS CLI) |
 | `EnableSessionManager=yes` on a live account | ✅ The guest came online in Systems Manager and returned live uptime. Interactive shell was outside this check. |
-| Current suite on Linux, Python 3.12 (Ubuntu 24.04) | ✅ 126 unit tests passed |
-| Idle locks and agent servers on the real Ubuntu 24.04 instance (systemd 255) | ✅ A real `systemd-inhibit --what=idle` lock was seen, `--check` passed with the live settings, and the waiting `codex remote-control` server was not counted as an agent. The rule that a server counts once it is busy two checks in a row came later and has only been unit-tested |
+| v1.0.1 unit tests and GitHub CI | ✅ 168 unit tests passed locally and all 33 GitHub CI jobs passed |
+| Idle locks and agent servers on the real Ubuntu 24.04 instance (systemd 255) | ✅ The timer saw a real Linux idle lock and let the idle clock advance with a quiet Codex server. During the v1.0.1 live test it reset the clock when the maintenance Codex server became busy. |
+| v1.0.1 redeploy and short real stop on Ubuntu 24.04 | ✅ The live page matched the release. A second run paused AI process monitoring and email for the test, while SSH and the other workload checks stayed active. The guest requested a stop after two idle minutes. AWS automation confirmed `stopped` and restarted the host. The normal 30-minute warning and 45-minute stop settings returned on boot. The PIN wake and emails were outside this run. |
 | Redesigned wake page and PIN eye toggle | ✅ Checked in Chromium at phone and desktop widths. Deployed controls verified on the live page. |
 | Manual stop and scoped permission | ✅ Confirmed stop passed with a simulated EC2 response. Live IAM simulation allowed only the configured instance, and cancelling kept it running. |
 | JSON discovery, authenticated status and stop confirmation | ✅ Live discovery listed all three actions, uptime matched Linux, and an unconfirmed stop returned `400`. |
